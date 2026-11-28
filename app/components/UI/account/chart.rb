@@ -124,10 +124,10 @@ class UI::Account::Chart < ApplicationComponent
     end
   end
 
-  # Formatted main indicator. Gains are signed explicitly (e.g. "+€79.53") since
-  # a gain of zero-or-more is otherwise indistinguishable from a balance.
+  # Positive gains are signed explicitly; an unavailable gain is not zero.
   def view_balance_display
-    signed_format(view_balance_money)
+    money = view_balance_money
+    money ? signed_format(money) : I18n.t("UI.account.chart.gains_unavailable", default: "Unavailable")
   end
 
   # Formatted family-currency amount for foreign-currency accounts, signed the
@@ -177,7 +177,7 @@ class UI::Account::Chart < ApplicationComponent
 
     begin
       base_money = view == "gains" ? gains_money : account.balance_money
-      base_money.exchange_to(account.family.currency)
+      base_money&.exchange_to(account.family.currency)
     rescue Money::ConversionError
       nil
     end
@@ -192,10 +192,18 @@ class UI::Account::Chart < ApplicationComponent
     @series ||= account.balance_series(period: period, view: view)
   end
 
+  def series_has_values?
+    series.values.any? { |point| !point.value.nil? }
+  end
+
+  def gains_date_frame?
+    view == "gains" && series.values.many? && !series_has_values?
+  end
+
   # Current total unrealized gains, taken from the series so the main indicator
   # always matches the last point of the chart (there is no stored gains column).
   def gains_money
-    series.values.last&.value || Money.new(0, account.currency)
+    series.values.last&.value
   end
 
   # A loan's chart offers a subset of the shared periods

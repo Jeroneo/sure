@@ -39,9 +39,11 @@
   </div>
 
   <%= turbo_frame_tag dom_id(@account, :chart_details) do %>
-    <div class="px-4">
-      <%= render partial: "shared/trend_change", locals: { trend: trend, comparison_label: comparison_label } %>
-    </div>
+    <% if (chart_trend = trend) %>
+      <div class="px-4">
+        <%= render partial: "shared/trend_change", locals: { trend: chart_trend, comparison_label: comparison_label } %>
+      </div>
+    <% end %>
 
     <% if loan_chart? %>
       <%# The loan balance chart: recorded balance, original schedule and
@@ -97,16 +99,18 @@
           balance, so it is privacy-sensitive like every other balance here. %>
       <p class="sr-only privacy-sensitive"><%= loan_chart[:aria_description] %></p>
     <% else %>
-      <div class="h-64 pb-4">
-        <% if series.any? %>
+      <% has_values = series_has_values? %>
+      <div class="relative h-64 pb-4">
+        <% if has_values || gains_date_frame? %>
           <div
-          id="lineChart"
-          class="w-full h-full privacy-sensitive"
-          data-controller="time-series-chart"
-          data-time-series-chart-selectable-value="true"
-          data-time-series-chart-data-value="<%= series.to_json %>"></div>
-        <% else %>
-          <div class="w-full h-full flex items-center justify-center">
+            id="lineChart"
+            class="w-full h-full privacy-sensitive"
+            data-controller="time-series-chart"
+            data-time-series-chart-selectable-value="true"
+            data-time-series-chart-data-value="<%= series.to_json %>"></div>
+        <% end %>
+        <% unless has_values %>
+          <div class="pointer-events-none absolute inset-0 flex items-center justify-center">
             <p class="text-secondary text-sm"><%= t("UI.account.chart.no_data_available") %></p>
           </div>
         <% end %>

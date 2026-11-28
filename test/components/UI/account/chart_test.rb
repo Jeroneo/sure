@@ -40,6 +40,56 @@ class UI::Account::ChartTest < ViewComponent::TestCase
     assert_equal "+$110.00", component.converted_balance_display
   end
 
+  test "renders unavailable Coinbase gains without converting or comparing a fabricated zero" do
+    wallet = coinbase_wallet
+    add_crypto_holding(wallet, Date.yesterday, price: 40, basis: 40)
+    add_crypto_holding(wallet, Date.current, price: 70, basis: nil)
+    Money.any_instance.expects(:exchange_to).never
+
+    render_inline(UI::Account::Chart.new(account: wallet, view: "gains"))
+
+    assert_selector "p.text-3xl", exact_text: "Unavailable"
+    assert_no_selector "p.text-secondary.privacy-sensitive"
+    assert_no_selector "turbo-frame > .px-4 p"
+    assert_nil gains_payload.fetch("trend")
+    assert_equal [ "0.0", nil ], gain_amounts
+  end
+
+  test "renders known Coinbase zero and positive gains with their actual converted amounts" do
+    wallet = coinbase_wallet
+    add_crypto_holding(wallet, Date.yesterday, price: 40, basis: 40)
+    add_crypto_holding(wallet, Date.current, price: 70, basis: 40)
+    ExchangeRate.create!(date: Date.current, from_currency: "EUR", to_currency: "USD", rate: 1.1)
+
+    through_yesterday = Period.custom(start_date: Date.current - 2, end_date: Date.yesterday)
+    render_inline(UI::Account::Chart.new(account: wallet, view: "gains", period: through_yesterday))
+    assert_selector "p.text-3xl", exact_text: "€0.00"
+    assert_selector "p.text-secondary.privacy-sensitive", exact_text: "$0.00"
+    assert_equal "0.0", gain_amounts.last
+
+    render_inline(UI::Account::Chart.new(account: wallet, view: "gains"))
+    assert_selector "p.text-3xl", exact_text: "+€30.00"
+    assert_selector "p.text-secondary.privacy-sensitive", exact_text: "+$33.00"
+    assert_equal "30.0", gain_amounts.last
+    assert_equal "30.0", gains_payload.fetch("trend").fetch("value").fetch("amount")
+  end
+
+  test "renders the no-data state when every Coinbase gain is unavailable" do
+    wallet = coinbase_wallet
+    add_crypto_holding(wallet, Date.yesterday, price: 40, basis: nil)
+    add_crypto_holding(wallet, Date.current, price: 70, basis: nil)
+    period = Period.custom(start_date: Date.yesterday, end_date: Date.current)
+
+    render_inline(UI::Account::Chart.new(account: wallet, view: "gains", period: period))
+
+    assert_selector "p.text-3xl", exact_text: "Unavailable"
+    assert_text I18n.t("UI.account.chart.no_data_available")
+    assert_selector "#lineChart[data-controller='time-series-chart'][data-time-series-chart-selectable-value='true']"
+    assert_equal [ Date.yesterday.iso8601, Date.current.iso8601 ], gains_payload.fetch("values").pluck("date")
+    assert_equal [ nil, nil ], gain_amounts
+    assert_nil gains_payload.fetch("trend")
+  end
+
   # A loan with a schedule takes the loan balance chart; every other
   # account keeps the chart it always had. Asserted on the mounted controller,
   # because "unchanged for everyone else" is the blast-radius promise this
@@ -332,6 +382,28 @@ class UI::Account::ChartTest < ViewComponent::TestCase
   end
 
   private
+    def coinbase_wallet
+      family = @account.family
+      wallet = family.accounts.create!(name: "Coinbase chart fixture", currency: "EUR", balance: 70, accountable: Crypto.new(subtype: "exchange"))
+      item = family.coinbase_items.create!(name: "Chart fixture", api_key: "fixture-key", api_secret: "fixture-secret")
+      provider = item.coinbase_accounts.create!(name: "ETH", account_id: "chart-eth", currency: "ETH")
+      wallet.account_providers.create!(provider: provider)
+      wallet
+    end
+
+    def add_crypto_holding(wallet, date, price:, basis:)
+      wallet.holdings.create!(security: securities(:aapl), date: date, qty: 1, price: price, amount: price,
+        currency: "EUR", cost_basis: basis, cost_basis_source: basis && "calculated")
+    end
+
+    def gains_payload
+      JSON.parse(page.find("#lineChart")["data-time-series-chart-data-value"])
+    end
+
+    def gain_amounts
+      gains_payload.fetch("values").last(2).map { |point| point.fetch("value")&.fetch("amount") }
+    end
+
     # 10 shares at $100 market price; gain = 1000 - cost_basis * 10
     def create_holding(cost_basis:)
       Holding.create!(

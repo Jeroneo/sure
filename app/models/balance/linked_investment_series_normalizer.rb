@@ -102,32 +102,15 @@ class Balance::LinkedInvestmentSeriesNormalizer
     active_points = series.values.select { |value| value.date >= first_supported_history_date }
     return series if active_points.blank?
 
-    opening_money = Money.new(opening_amount(first_supported_history_date), active_points.first.value.currency)
-
-    if first_supported_history_date >= series.start_date && active_points.first.date > first_supported_history_date
-      # Periodic sampling missed the exact opening date (e.g. coarse 1-month or
-      # 1-week intervals): prepend an anchor point on the exact opening date with
-      # the initial balance (e.g. $0), only when the inception date falls within
-      # the requested series date range.
-      active_points = [ opening_point(date: first_supported_history_date, date_formatted: nil, value: opening_money), *active_points ]
-    elsif active_points.first.date == first_supported_history_date &&
-          first_provider_activity_date == first_supported_history_date
-      # Sampling landed exactly on the opening date (e.g. a daily "All" chart)
-      # and that date is the first provider activity date: the first point
-      # carries the day's closing balance, which already includes the first
-      # activity. Reset it to the balance before that activity (#3959).
-      # When the inception date comes from provider holdings rather than
-      # activity, the first point is genuine supported history and is kept.
-      first_point = active_points.first
-      active_points = [
-        opening_point(date: first_point.date, date_formatted: first_point.date_formatted, value: opening_money),
-        *active_points.drop(1)
-      ]
+    # Coinbase history is measured at the close. Trim unsupported dates without
+    # replacing a real close (or an unavailable gain) with a pre-activity point.
+    unless account.exclusive_coinbase_crypto_wallet?
+      active_points = align_inception(active_points, first_supported_history_date)
     end
 
     return series if unchanged?(active_points)
 
-    Series.new(
+    series.class.new(
       start_date: active_points.first.date,
       end_date: series.end_date,
       interval: series.interval,
@@ -141,6 +124,21 @@ class Balance::LinkedInvestmentSeriesNormalizer
   end
 
   private
+
+    def align_inception(active_points, first_supported_history_date)
+      first_point = active_points.first
+      if first_supported_history_date >= series.start_date && first_point.date > first_supported_history_date
+        # Coarse sampling missed an opening inside the requested range.
+        opening_money = Money.new(opening_amount(first_supported_history_date), first_point.value.currency)
+        [ opening_point(date: first_supported_history_date, date_formatted: nil, value: opening_money), *active_points ]
+      elsif first_point.date == first_supported_history_date && first_provider_activity_date == first_supported_history_date
+        # Show the balance before the first activity instead of its close (#3959).
+        opening_money = Money.new(opening_amount(first_supported_history_date), first_point.value.currency)
+        [ opening_point(date: first_point.date, date_formatted: first_point.date_formatted, value: opening_money), *active_points.drop(1) ]
+      else
+        active_points
+      end
+    end
 
     # The balance just before the first provider activity: 0 for views that
     # measure change (gains, holdings), the opening anchor balance for balance

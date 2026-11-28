@@ -92,6 +92,16 @@ export default class extends Controller {
       return;
     }
 
+    // A date range and available values are independent. Keep the time domain
+    // selectable without drawing value geometry or a fake singleton dot.
+    if (this._normalDataPoints.length && !this._normalDataPoints.some(this._hasDatumValue)) {
+      if (this._normalDataPoints.length > 1) {
+        if (this.useLabelsValue) this._drawXAxisLabels();
+        if (this.selectableValue) this._drawDragSelectOverlay(false);
+      }
+      return;
+    }
+
     if (this._normalDataPoints.length < 2) {
       this._drawEmpty();
     } else {
@@ -184,14 +194,14 @@ export default class extends Controller {
       .append("stop")
       .attr("class", "start-color")
       .attr("offset", "0%")
-      .attr("stop-color", this.dataValue.trend.color);
+      .attr("stop-color", this._trendColor);
 
     // Second stop - trend color right before split
     gradient
       .append("stop")
       .attr("class", "split-before")
       .attr("offset", "100%")
-      .attr("stop-color", this.dataValue.trend.color);
+      .attr("stop-color", this._trendColor);
 
     // Third stop - gray color right after split
     gradient
@@ -296,6 +306,7 @@ export default class extends Controller {
         "d",
         d3
           .area()
+          .defined(this._hasDatumValue)
           .x((d) => this._d3XScale(d.date))
           .y0(this._d3ContainerHeight)
           .y1((d) => this._d3YScale(this._getDatumValue(d))),
@@ -343,7 +354,7 @@ export default class extends Controller {
     this._bindTooltipHandlers(rect);
   }
 
-  _drawDragSelectOverlay() {
+  _drawDragSelectOverlay(withHover = true) {
     const brush = d3
       .brushX()
       .extent([
@@ -356,8 +367,10 @@ export default class extends Controller {
       // charts. Drag-select is a mouse-only affordance for now, so opt out of
       // touch handling and leave scrolling/panning untouched on mobile.
       .touchable(false)
-      .on("start brush", (event) => this._handleDragSelectMove(event))
       .on("end", (event) => this._handleDragSelectEnd(event));
+    if (withHover) {
+      brush.on("start brush", (event) => this._handleDragSelectMove(event));
+    }
 
     const brushGroup = this._d3Group
       .append("g")
@@ -373,7 +386,7 @@ export default class extends Controller {
 
     // Idle hovering (before any mousedown) still goes through the overlay's
     // own mousemove — only an in-progress drag needs the brush events above.
-    if (this.useTooltipValue) {
+    if (withHover && this.useTooltipValue) {
       this._bindTooltipHandlers(brushGroup.select(".overlay"));
     }
 
@@ -466,17 +479,17 @@ export default class extends Controller {
 
         this._renderTooltipAt(datum, event.pageX, event.pageY);
       })
-      .on("mouseout", (event) => {
-        const hoveringOnGuideline =
-          event.toElement?.classList.contains("guideline");
-
-        if (!hoveringOnGuideline) {
-          this._hideTooltip();
-        }
-      });
+      .on("mouseout", () => this._hideTooltip());
   }
 
   _renderTooltipAt(datum, pageX, pageY) {
+    // Snap by date first, then suppress unavailable points. Filtering them out
+    // before snapping would show another day's gain over the gap.
+    if (!this._hasDatumValue(datum)) {
+      this._hideTooltip();
+      return;
+    }
+
     const estimatedTooltipWidth = 250;
     const pageWidth = document.body.clientWidth;
     const tooltipX = pageX + 10;
@@ -491,7 +504,7 @@ export default class extends Controller {
     this._d3Group.selectAll(".data-point-circle").remove();
     this._d3Group.selectAll(".guideline").remove();
 
-    // Guideline
+    // Decorative only: it sits above the brush and must not intercept a drag.
     this._d3Group
       .append("line")
       .attr("class", "guideline text-subdued")
@@ -500,6 +513,7 @@ export default class extends Controller {
       .attr("x2", this._d3XScale(datum.date))
       .attr("y2", this._d3ContainerHeight)
       .attr("stroke", "currentColor")
+      .attr("pointer-events", "none")
       .attr("stroke-dasharray", "4, 4");
 
     // Big circle
@@ -542,31 +556,29 @@ export default class extends Controller {
   }
 
   _tooltipTemplate(datum) {
+    const { trend } = datum;
+    const trendIcon = trend
+      ? `<div class="flex items-center justify-center h-4 w-4">${this._getTrendIcon(datum)}</div>`
+      : "";
+    let change = "";
+    if (trend) {
+      change = this._extractNumericValue(trend.value) === 0
+        ? `<span class="w-20"></span>`
+        : `<span class="tabular-nums" style="color: ${trend.color};">${this._extractFormattedValue(trend.value)}${
+            trend.percent === null ? "" : ` (${trend.percent_formatted})`
+          }</span>`;
+    }
+
     return `
       <div class="text-xs text-secondary mb-1">
         ${datum.date_formatted}
       </div>
       <div class="flex items-center gap-4">
         <div class="flex items-center gap-2 text-primary font-medium tabular-nums">
-          <div class="flex items-center justify-center h-4 w-4">
-            ${this._getTrendIcon(datum)}
-          </div>
-          ${this._extractFormattedValue(datum.trend.current)}
+          ${trendIcon}
+          ${this._extractFormattedValue(trend?.current ?? datum.value)}
         </div>
-
-        ${
-          this._extractNumericValue(datum.trend.value) === 0
-            ? `<span class="w-20"></span>`
-            : `
-          <span class="tabular-nums" style="color: ${datum.trend.color};">
-            ${this._extractFormattedValue(datum.trend.value)}${
-              datum.trend.percent === null
-                ? ""
-                : ` (${datum.trend.percent_formatted})`
-            }
-          </span>
-        `
-        }
+        ${change}
       </div>
     `;
   }
@@ -592,9 +604,12 @@ export default class extends Controller {
     return this._extractNumericValue(datum.value);
   };
 
+  _hasDatumValue = (datum) => Number.isFinite(this._getDatumValue(datum));
+
   _extractNumericValue = (numeric) => {
+    if (numeric == null) return NaN;
     if (typeof numeric === "object" && "amount" in numeric) {
-      return Number(numeric.amount);
+      return numeric.amount == null ? NaN : Number(numeric.amount);
     }
     return Number(numeric);
   };
@@ -663,12 +678,13 @@ export default class extends Controller {
   }
 
   get _trendColor() {
-    return this.dataValue.trend.color;
+    return this.dataValue.trend?.color ?? "var(--color-gray)";
   }
 
   get _d3Line() {
     return d3
       .line()
+      .defined(this._hasDatumValue)
       .x((d) => this._d3XScale(d.date))
       .y((d) => this._d3YScale(this._getDatumValue(d)));
   }
