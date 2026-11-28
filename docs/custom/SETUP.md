@@ -1,0 +1,47 @@
+# Setup and tests
+
+Use an isolated development environment and synthetic data. Follow the repository's [development instructions](../../README.md) and [Docker hosting guide](../hosting/docker.md) for prerequisites, configuration and secrets management. Never publish configuration containing credentials or reuse live data for tests. Preserve existing encryption keys when operating an existing installation.
+
+## Development
+
+From the repository root, install the Ruby version specified in `.ruby-version`, PostgreSQL and Redis, configure a private local environment using the supplied example, then run the documented setup:
+
+```sh
+cp .env.local.example .env.local
+bin/setup
+bin/dev
+```
+
+`bin/setup` changes the local development database; use only an isolated target and inspect the script first. Configure provider integrations using the upstream guide. Trade Republic authentication expires normally and requires reauthentication; do not persist a PIN or configure automatic token renewal.
+
+## Normal image build
+
+From the repository root, using its Dockerfile and an appropriately configured Docker builder:
+
+```sh
+docker build -t sure-custom:local .
+```
+
+Record the resulting image digest and source commit/tree. A successful build is not financial or production acceptance; follow the hosting guide for separately configured services and secrets. Do not substitute a public image for a qualified custom image.
+
+## Tests
+
+Run against dedicated test services and synthetic fixtures, with the same dependencies and runtime as the candidate. From the repository root:
+
+```sh
+bin/rubocop
+bin/rails test
+DISABLE_PARALLELIZATION=true bin/rails test:system
+```
+
+Run the JavaScript tests recursively where Node is available:
+
+```sh
+python3 -c 'from pathlib import Path; import subprocess; files=sorted(Path("test/javascript").rglob("*_test.mjs")); assert files; subprocess.run(["node", "--test", *map(str, files)], check=True)'
+```
+
+Some tests require browser tooling, network access or specific services; inspect and report prerequisites, skips and failures. Run focused provider, authentication, account-lifecycle, financial-history and migration/rollback tests as well. Final-image synthetic financial tests and independent fixture cleanup are separate gates; never treat these commands alone as live authorization.
+
+## Optional gold
+
+A gold updater is an external adapter and is not yet ported to this fork. A normal image build neither installs nor schedules it. Integrate, test and operate any such adapter separately; verify its quantity assumptions and drain its scheduler before changing its account, quantity or performing a restore/upgrade. Keep purchase cost, current spot and historical reference prices distinct.

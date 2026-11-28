@@ -1,0 +1,28 @@
+# Customizations
+
+This fork starts from Sure `v0.7.6-hotfix.1`, upstream commit `4b549c6e72c98d76352cd0645bca585e012ce424`. Changes in a working tree are candidates until committed, built and tested; these descriptions are contracts to verify, not claims that a deployment has occurred.
+
+## Coinbase
+
+- Paginate wallet discovery. Preserve complete governed wallet membership, including zero-balance and legacy sources, and retain wallet-scoped activity occurrences and native identities. Refuse missing, incomplete or materially changed accepted evidence rather than silently publishing partial history.
+- Account for fees once, paired internal transfers and cashless crypto subledgers. Reward receipts increase quantity without treating their receipt market value as contributed capital. Original cost and realized gains remain unknown when evidence is incomplete; forward-only baselines are explicit policy, not historical or tax basis.
+- Bind settlement to verified exact-date FX. Reacquire genuine UTC closing marks with bounded requests and revalidate them at publication; cached provisional status is not authority for a close. Missing evidence must not become zero or an assumed exchange rate.
+- Preserve manual valuation and ownership boundaries. Bind closed history and gain displays to activity/publication lineage; withhold stale gains after changed source facts until the current processor and history publication establish a coherent generation.
+- Serialize or reject stale links, relinks, unlinks, remapping and concurrent publication; preserve unrelated accounts and concurrent manual-basis edits.
+
+## Trade Republic
+
+- Respect server-issued authentication expiry and require normal reauthentication. No PIN persistence or automatic token renewal. Fence stale login generations and bind QR polling/cancellation to the actual challenge.
+- Prefer standard market prices; accept broker fallback only with valid positive finite price, actual currency/date and eligible prior-only FX. Current repricing is not fresh broker activity or historical portfolio reconstruction.
+- Capture and route the whole position group and cash before atomic current-position/balance publication. Refuse stale routes, partial groups and failed first-buy empties. Preserve edited, excluded, locked and reconciled records; equivalent replay retains protected native fields and conflicting replay rolls back siblings. Legacy ISIN rematching checks protected entries and trades before updates.
+- The additive position-snapshot migration requires explicit migration and rollback tests on isolated data before any deployment.
+
+## Shared providers and account lifecycle
+
+Yahoo uses a truthful Sure client identity, query2, no retries and instance pacing. Missing provider data remains unavailable, not a guessed substitute. Persisted account routes are checked before destructive link operations; holding publication preserves concurrent manual basis and treats a supported zero differently from unknown. Review all related UI, JavaScript, locales, schema, migrations and tests together.
+
+## Scope limits
+
+External one-off financial-operation dispatchers and deployment-specific custody are not part of this fork's application feature set. Installing the application does not execute a separate historical import or repair. Validate those operations independently on their exact inputs and implementation.
+
+The optional gold updater is a separate external adapter, not yet ported into this fork. It must never be assumed present or enabled by a normal application build. See [setup](SETUP.md) and [upgrading](UPGRADING.md).
