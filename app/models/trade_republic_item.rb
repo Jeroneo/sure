@@ -35,7 +35,6 @@ class TradeRepublicItem < ApplicationRecord
   scope :needs_update, -> { where(status: :requires_update) }
 
   before_save :set_session_expires_at, if: -> { session_blob_changed? || (session_expires_at.nil? && session_configured?) }
-  after_commit :schedule_sync_before_session_expires, if: -> { saved_change_to_session_expires_at? && session_expires_at.present? }
 
   # Reloading represents a new persisted state; never carry an authentication
   # PIN across that boundary in the in-memory model instance.
@@ -322,9 +321,5 @@ class TradeRepublicItem < ApplicationRecord
 
     def set_session_expires_at
       self.session_expires_at = session_configured? ? Provider::TradeRepublicSession.expires_at(session_blob) : nil
-    end
-
-    def schedule_sync_before_session_expires
-      TradeRepublicPreExpirySyncJob.schedule_for(self)
     end
 end

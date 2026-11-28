@@ -331,22 +331,22 @@ class TradeRepublicItemTest < ActiveSupport::TestCase
     item.trade_republic_provider(pin: "1234")
   end
 
-  test "a new session records when it expires and plans a sync before then" do
+  test "a new session records when it expires without scheduling expiry work" do
     item = trade_republic_items(:configured_item)
     expires_at = 23.hours.from_now.change(usec: 0)
 
-    assert_enqueued_with job: TradeRepublicPreExpirySyncJob, at: expires_at - TradeRepublicPreExpirySyncJob::LEAD_TIME do
+    assert_no_enqueued_jobs do
       item.update!(session_blob: trade_republic_session_blob(expires_at: expires_at))
     end
     assert_equal expires_at, item.reload.session_expires_at
   end
 
-  test "a refreshed session with the same expiry plans no extra sync" do
+  test "a refreshed session with the same expiry schedules no work" do
     item = trade_republic_items(:configured_item)
     expires_at = 23.hours.from_now.change(usec: 0)
     item.update!(session_blob: trade_republic_session_blob(expires_at: expires_at))
 
-    assert_no_enqueued_jobs only: TradeRepublicPreExpirySyncJob do
+    assert_no_enqueued_jobs do
       item.update!(session_blob: trade_republic_session_blob(expires_at: expires_at).sub("session", "renewed"))
     end
   end
