@@ -70,6 +70,18 @@ class Trade < ApplicationRecord
     INTERNAL_MOVEMENT_LABELS.include?(investment_activity_label)
   end
 
+  def coinbase_wallet_activity?
+    extra&.dig("coinbase", "cashless_wallet") == true
+  end
+
+  def coinbase_paired_movement?
+    coinbase_wallet_activity? && extra.dig("coinbase", "pair").present?
+  end
+
+  def coinbase_placeholder_price?
+    coinbase_wallet_activity? && (coinbase_paired_movement? || internal_movement? || !price.positive?)
+  end
+
   class << self
     def build_name(type, qty, ticker)
       prefix = type == "buy" ? "Buy" : "Sell"
@@ -79,11 +91,19 @@ class Trade < ApplicationRecord
 
   def unrealized_gain_loss
     return nil unless qty.positive?
+
+    coinbase_activity = coinbase_wallet_activity?
+    if coinbase_activity
+      cost_basis = coinbase_purchase_cost
+      return nil unless cost_basis
+    end
+
     current_price = security.current_price
     return nil if current_price.nil?
+    return nil if coinbase_activity && current_price.currency != cost_basis.currency
 
     current_value = current_price * qty.abs
-    cost_basis = price_money * qty.abs + fee_money
+    cost_basis ||= price_money * qty.abs + fee_money
 
     Trend.new(current: current_value, previous: cost_basis)
   end
@@ -172,6 +192,17 @@ class Trade < ApplicationRecord
 
   private
 
+    # The admitted purchase total already includes the fee. A transfer's mark
+    # (including a zero placeholder) is not evidence of its acquisition cost.
+    def coinbase_purchase_cost
+      provenance = extra.fetch("coinbase")
+      return unless provenance["source_type"].in?(%w[buy advanced_trade_fill]) &&
+        provenance["fee_status"].in?(%w[explicit total_minus_subtotal])
+
+      total = provenance["native_acquisition_cost"].to_d
+      Money.new(total, currency) if total.positive?
+    end
+
     def exchange_rate_must_be_valid
       if extra&.dig("exchange_rate_invalid")
         errors.add(:exchange_rate, "must be a number")
@@ -213,8 +244,11 @@ class Trade < ApplicationRecord
       # difference is booked as a gain the user never made.
       return nil if internal_movement?
 
-      holding = basis_holding
+      # Verified proceeds don't authenticate the original disposed units' tax
+      # cost. A manual or calculated Coinbase snapshot is economic basis only.
+      return nil if coinbase_wallet_activity?
 
+      holding = basis_holding
       return nil unless holding&.avg_cost
 
       cost_basis = holding.avg_cost * qty.abs

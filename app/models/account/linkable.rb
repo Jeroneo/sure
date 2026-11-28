@@ -57,6 +57,18 @@ module Account::Linkable
     account_providers.find_by(provider_type: provider_type)&.provider
   end
 
+  # Admission for complete, cashless Coinbase activity and current-only basis.
+  # Other Coinbase wallets keep ordinary account/holding behavior.
+  def exclusive_coinbase_crypto_wallet?
+    return false unless accountable_type == "Crypto" && !plaid_account_id && !simplefin_account_id
+
+    links = account_providers.pluck(:provider_type, :provider_id)
+    return false unless links.one? && links.first.first == "CoinbaseAccount"
+
+    CoinbaseAccount.joins(:coinbase_item).where(coinbase_items: { family_id: family_id })
+      .exists?(id: links.first.last, currency: %w[BTC ETH SOL])
+  end
+
   # Convenience method to get the provider name
   def provider_name
     # Try new system first

@@ -103,6 +103,7 @@ class Family::FinancialDataReset
     else
       blob_ids = []
       ActiveRecord::Base.transaction do
+        family.lock_financial_lifecycle!(provider_items: provider_item_associations)
         blob_ids = active_storage_blob_ids
         delete_financial_data!
       end

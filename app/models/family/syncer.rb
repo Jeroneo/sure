@@ -37,7 +37,19 @@ class Family::Syncer
         family.public_send(association).syncable
       end
 
-      provider_items + family.accounts.manual
+      provider_items + family.accounts.manual + trade_republic_position_accounts
+    end
+
+    # Reauthentication is needed for new broker activity, not to mark already
+    # known quantities using the separately configured securities provider.
+    def trade_republic_position_accounts
+      family.trade_republic_items.active
+        .includes(trade_republic_accounts: { account_provider: :account })
+        .reject(&:ready_for_sync?)
+        .flat_map(&:trade_republic_accounts)
+        .select(&:positions_valued?)
+        .filter_map(&:usable_account)
+        .uniq
     end
 
     def syncable_item_associations

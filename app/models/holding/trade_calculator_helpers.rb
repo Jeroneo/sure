@@ -31,6 +31,11 @@ module Holding::TradeCalculatorHelpers
     # disposal's price is returned unchanged rather than as a fee-adjusted figure
     # that nothing should use.
     def effective_trade_price(trade, date:)
+      # Coinbase basis is published only on the reconciled current snapshot.
+      # Daily generic replay cannot infer basis from the individual wallet legs.
+      @coinbase_basis_current_only = account.exclusive_coinbase_crypto_wallet? unless defined?(@coinbase_basis_current_only)
+      return nil if @coinbase_basis_current_only || trade.coinbase_wallet_activity?
+
       price = converted_trade_price(trade, date: date)
       return price unless trade.qty&.positive?
 

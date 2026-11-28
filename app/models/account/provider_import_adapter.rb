@@ -1,4 +1,6 @@
 class Account::ProviderImportAdapter
+  class HoldingOwnershipCollision < StandardError; end
+
   attr_reader :account, :skipped_entries
 
   # @param account [Account] the account every import through this adapter lands on
@@ -429,7 +431,12 @@ class Account::ProviderImportAdapter
     raise ArgumentError, "security is required" if security.nil?
     raise ArgumentError, "source is required" if source.blank?
 
+    expected_provider_type = { "coinbase" => "CoinbaseAccount", "trade_republic" => "TradeRepublicAccount" }[source]
     Account.transaction do
+      if expected_provider_type && !account.account_providers.exists?(id: account_provider_id, provider_type: expected_provider_type)
+        raise HoldingOwnershipCollision, "Holding ownership collision: missing #{expected_provider_type} link for account #{account.id}"
+      end
+
       # Two strategies for finding/creating holdings:
       # 1. By external_id (SimpleFin approach) - tracks each holding uniquely
       # 2. By security+date+currency (Plaid approach) - overwrites holdings for same security/date
@@ -449,7 +456,7 @@ class Account::ProviderImportAdapter
             currency: currency
           }
           fallback_1a_attrs[:account_provider_id] = account_provider_id if account_provider_id.present?
-          holding = account.holdings.find_by(fallback_1a_attrs)
+          holding = find_holding_candidate(account.holdings.where(fallback_1a_attrs), strict: expected_provider_type.present?)
 
           # Fallback path 1b: match by provider_security ticker (for remapped holdings when
           # Security::Resolver returns a different security instance for the same ticker)
@@ -461,7 +468,7 @@ class Account::ProviderImportAdapter
               .where(date: date, currency: currency)
               .where("ps.ticker = ?", security.ticker)
             scope = scope.where(account_provider_id: account_provider_id) if account_provider_id.present?
-            holding = scope.first
+            holding = find_holding_candidate(scope, strict: expected_provider_type.present?)
           end
 
           # Fallback path 2: match by (security, date, currency) — and when provided,
@@ -495,7 +502,7 @@ class Account::ProviderImportAdapter
         # account_provider_id so another provider's row is not claimed.
         remapped_attrs = { provider_security: security, date: date, currency: currency }
         remapped_attrs[:account_provider_id] = account_provider_id if account_provider_id.present?
-        holding = account.holdings.find_by(remapped_attrs)
+        holding = find_holding_candidate(account.holdings.where(remapped_attrs), strict: expected_provider_type.present?)
 
         holding ||= account.holdings.find_or_initialize_by(
           security: security,
@@ -506,7 +513,9 @@ class Account::ProviderImportAdapter
 
       # Early cross-provider composite-key conflict guard: avoid attempting a write
       # that would violate a unique index on (account_id, security_id, date, currency).
-      if external_id.present?
+      if expected_provider_type
+        check_holding_owner!(holding, account_provider_id) if holding.persisted?
+      elsif external_id.present?
         existing_composite = account.holdings.find_by(
           security: security,
           date: date,
@@ -570,11 +579,27 @@ class Account::ProviderImportAdapter
 
       holding.assign_attributes(attributes)
 
+      if expected_provider_type
+        # A retained remap can change the actual unique key. Never use that key
+        # alone as evidence that a different row belongs to this position.
+        existing = account.holdings.find_by(security_id: holding.security_id, date: holding.date, currency: holding.currency)
+        check_holding_owner!(existing, account_provider_id) if existing
+        if existing && existing.id != holding.id
+          raise HoldingOwnershipCollision, "Holding ownership collision: multiple holding identities for account #{account.id}"
+        end
+      end
+
       begin
         Holding.transaction(requires_new: true) do
           holding.save!
         end
       rescue ActiveRecord::RecordNotUnique => e
+        if expected_provider_type
+          # A writer may have occupied the key after the read above. Refuse it
+          # rather than handing it to the legacy best-effort adoption handler.
+          raise HoldingOwnershipCollision, "Holding ownership collision: concurrent holding write for account #{account.id}"
+        end
+
         # Handle unique index collisions on (account_id, security_id, date, currency)
         # that can occur when another provider (or concurrent import) already
         # created a row for this composite key. Use the existing row and keep
@@ -665,6 +690,22 @@ class Account::ProviderImportAdapter
 
       holding
     end
+  end
+
+  private def find_holding_candidate(scope, strict:)
+    return scope.first unless strict
+
+    candidates = scope.limit(2).to_a
+    if candidates.many?
+      raise HoldingOwnershipCollision, "Holding ownership collision: ambiguous remap for account #{account.id}"
+    end
+    candidates.first
+  end
+
+  private def check_holding_owner!(holding, account_provider_id)
+    return if holding.account_provider_id == account_provider_id
+
+    raise HoldingOwnershipCollision, "Holding ownership collision: holding #{holding.id} is not owned by this connection"
   end
 
   # Imports a trade (investment transaction) from a provider

@@ -40,10 +40,21 @@ class Holding::CurrentForInvestmentAccounts
   def relation
     return Holding.none if account_ids.empty?
 
+    providers = TradeRepublicAccount.joins(account_provider: :account)
+      .where(account_providers: { account_id: account_ids })
+      .includes(account_provider: { account: [ :accountable, :account_providers ] })
+      .select(&:positions_valued?)
+    positions_ids = providers.map { |provider| provider.current_account.id }
+    ordinary_ids = account_ids - positions_ids
+    ordinary = Holding.where(account_id: ordinary_ids).where(CURRENT_HOLDINGS_SQL, account_ids: ordinary_ids)
+    positions = providers.reduce(Holding.none) do |scope, provider|
+      scope.or(provider.current_account.current_trade_republic_holdings(provider))
+    end
+
     Holding
       .where(account_id: account_ids)
       .where.not(qty: 0)
-      .where(CURRENT_HOLDINGS_SQL, account_ids: account_ids)
+      .merge(ordinary.or(positions))
   end
 
   private

@@ -775,7 +775,7 @@ en:
         qr_instruction: Scan the QR code with your phone's camera, then approve the login in the Trade Republic app.
         qr_success: Login approved. Sure is refreshing the provider page.
         qr_error: QR login could not be started. Please try again.
-        requires_update: Log in again to resume syncing.
+        requires_update: Trade Republic sessions usually expire after about 24 hours. Reconnect to import new activity and updated quantities. Known positions can still be repriced when market quotes are available.
         session_expires_in: "Login expires in %{time} (%{at})."
         add_account: Add another connection
         save_configuration: Save & Start Login

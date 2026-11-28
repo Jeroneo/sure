@@ -33,6 +33,14 @@ class Balance::SyncCache
     entries_by_date[date]&.select { |e| e.transaction? || e.trade? } || []
   end
 
+  # Settlement takes place outside a dedicated wallet. Keep the ledger rows
+  # for holdings and basis, but do not ask for cash FX to discard it later.
+  def self.coinbase_settlement?(entry, cashless:)
+    entry.trade? && entry.source == "coinbase" &&
+      (entry.entryable.coinbase_wallet_activity? ||
+        (cashless && entry.external_id.to_s.start_with?("coinbase_txn_", "coinbase_buy_", "coinbase_sell_")))
+  end
+
   private
     attr_reader :account
 
@@ -74,8 +82,11 @@ class Balance::SyncCache
     def converted_entries
       @converted_entries ||= begin
         missing_rate_pairs = []
+        cashless = account.exclusive_coinbase_crypto_wallet?
 
         converted = account.entries.excluding_pending.excluding_split_parents.includes(:entryable).order(:date).to_a.filter_map do |e|
+          next if cashless && self.class.coinbase_settlement?(e, cashless: true)
+
           custom_rate = e.entryable.exchange_rate if e.entryable.respond_to?(:exchange_rate)
 
           # Use Money#exchange_to with custom rate if available, standard lookup otherwise.

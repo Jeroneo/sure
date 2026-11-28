@@ -38,9 +38,9 @@ module Syncable
     end
 
     if association(:syncs).loaded?
-      syncs.select(&:completed?).max_by { |sync| [ sync.created_at, sync.id ] }
+      syncs.select { |sync| sync.completed? && sync.counts_for_last_synced_at? }.max_by { |sync| [ sync.created_at, sync.id ] }
     else
-      syncs.completed.ordered.first
+      syncs.completed.for_last_synced_at.ordered.first
     end
   end
 

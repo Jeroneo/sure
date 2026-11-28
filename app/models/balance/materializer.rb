@@ -1,4 +1,6 @@
 class Balance::Materializer
+  class OwnershipChanged < StandardError; end
+
   # Upsert in chunks so that the intermediate attribute-hash array doesn't sit
   # in memory alongside the full @balances array. Reduces peak RSS during sync
   # for accounts with multi-year history.
@@ -14,26 +16,34 @@ class Balance::Materializer
   end
 
   def materialize_balances
-    Balance.transaction do
-      materialize_holdings
-      calculate_balances
+    # Market imports have already returned. Serialize the financial write with
+    # link admission and re-read routing after acquiring the account row.
+    # Use a savepoint if the caller is already in a transaction and handles
+    # a refusal: earlier holding writes must still roll back.
+    account.with_lock(requires_new: true) do
+      provider = account.provider_account_for("TradeRepublicAccount")
+      if provider&.positions_valued?
+        raise OwnershipChanged, "Trade Republic ownership changed before generic balance publication"
+      end
 
-      Rails.logger.info("Persisting #{@balances.size} balances")
-      persist_balances
+      ExchangeRate.with_cached_rates do
+        materializer = Holding::Materializer.new(account, strategy: strategy, security_ids: security_ids)
+        materializer.materialize_holdings
+        materializer.with_balance_holdings { calculate_balances }
 
-      purge_stale_balances
+        Rails.logger.info("Persisting #{@balances.size} balances")
+        persist_balances
 
-      if strategy == :forward
-        update_account_info
+        purge_stale_balances
+
+        if strategy == :forward
+          update_account_info
+        end
       end
     end
   end
 
   private
-    def materialize_holdings
-      @holdings = Holding::Materializer.new(account, strategy: strategy, security_ids: security_ids).materialize_holdings
-    end
-
     def update_account_info
       # Query fresh balance from DB to get generated column values
       current_balance = account.balances

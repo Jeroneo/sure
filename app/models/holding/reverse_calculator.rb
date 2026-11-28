@@ -79,6 +79,7 @@ class Holding::ReverseCalculator
 
       trade_entries.each do |trade_entry|
         trade = trade_entry.entryable
+        next if trade.coinbase_paired_movement?
         security_id = trade.security_id
         qty_change = trade.qty
         qty_change = qty_change * -1 if direction == :reverse
@@ -133,7 +134,7 @@ class Holding::ReverseCalculator
       # get_trades is already chronological (date, then created_at, then id).
       # Re-sorting by date alone is unstable and could reorder same-day trades,
       # which matters because the tracker is order-sensitive once sells relieve.
-      trades = portfolio_cache.get_trades
+      trades = portfolio_cache.get_trades.reject { |entry| entry.entryable.coinbase_paired_movement? }
       events = replay_events(trades)
 
       # A reverse-synced account can hold shares before its first imported trade,

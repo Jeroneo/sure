@@ -284,6 +284,8 @@ class AccountsController < ApplicationController
         else
           redirect_to accounts_path, notice: t("accounts.destroy.success", type: @account.accountable_type)
         end
+      rescue Account::LinkedDeletionConflict
+        redirect_to account_path(@account), alert: t("accounts.destroy.cannot_delete_linked")
       rescue => e
         Rails.logger.error "Failed to schedule account #{@account.id} for deletion: #{e.message}"
         redirect_to accounts_path, alert: t("accounts.destroy.failed")
@@ -297,23 +299,30 @@ class AccountsController < ApplicationController
   def unlink
     begin
       Account.transaction do
+        # FinanceKit revocation retains its existing family-first lock order.
         @account.provider_account_for("FinancekitAccountLineage")&.disconnect!
 
-        # Detach holdings from provider links before destroying them
-        provider_link_ids = @account.account_providers.pluck(:id)
-        if provider_link_ids.any?
-          Holding.where(account_provider_id: provider_link_ids).update_all(account_provider_id: nil)
+        # Coinbase publication locks source wallets before native accounts.
+        coinbase_routes = @account.account_providers.where(provider_type: CoinbaseAccount.name).pluck(:id, :provider_id).to_h
+        CoinbaseAccount.lock_link_wallets!(*coinbase_routes.values) if coinbase_routes.any?
+        @account.lock!
+
+        links = @account.account_providers.reload
+        current_routes = links.filter_map { |link| [ link.id, link.provider_id ] if link.provider_type == CoinbaseAccount.name }.to_h
+        if current_routes != coinbase_routes
+          raise ActiveRecord::RecordNotDestroyed, "Coinbase links changed while unlinking; try again"
         end
 
         # Capture provider accounts before clearing links (so we can destroy them)
         simplefin_account_to_destroy = @account.simplefin_account
 
+        # Let link callbacks retain history before dependent holdings nullify.
         # Remove new system links (account_providers join table)
         # SnaptradeAccount records are preserved (not destroyed) so users can relink later.
         # This follows the Plaid pattern where the provider account survives as "unlinked".
         # SnapTrade has limited connection slots (5 free), so preserving the record avoids
         # wasting a slot on reconnect.
-        @account.account_providers.reload.destroy_all
+        links.destroy_all
 
         # Remove legacy system links (foreign keys)
         @account.update!(plaid_account_id: nil, simplefin_account_id: nil)

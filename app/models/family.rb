@@ -1,4 +1,6 @@
 class Family < ApplicationRecord
+  before_destroy :lock_financial_lifecycle!, prepend: true, if: :persisted?
+
   has_many :financekit_items, dependent: :destroy
   has_many :financekit_account_lineages, dependent: :destroy
   has_many :financekit_conflicts, dependent: :destroy
@@ -131,6 +133,10 @@ class Family < ApplicationRecord
     end
 
   public
+
+  def lock_financial_lifecycle!(provider_items: nil)
+    FinancialLifecycleFence.new(self, provider_items: provider_items).lock!
+  end
 
   has_many :llm_usages, dependent: :destroy
   has_many :recurring_transactions, dependent: :destroy

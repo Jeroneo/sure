@@ -122,6 +122,17 @@ class SimplefinItem::RepairStaleLinkagesTest < ActiveSupport::TestCase
 
     assert_nil @item.upstream_account_ids
 
+    # UUID ordering does not identify the row created by the repair attempt.
+    DebugLogEntry.create!(
+      id: "ffffffff-ffff-ffff-ffff-ffffffffffff",
+      category: "sync",
+      level: "info",
+      message: "Unrelated retained sync log",
+      source: self.class.name,
+      family: @family
+    )
+
+    existing_log_ids = DebugLogEntry.ids
     assert_difference "DebugLogEntry.count", 1 do
       @item.send(:repair_stale_linkages, [ linked_sfa, unlinked_sfa ])
     end
@@ -129,7 +140,7 @@ class SimplefinItem::RepairStaleLinkagesTest < ActiveSupport::TestCase
     assert_equal account, linked_sfa.reload.current_account
     assert_nil unlinked_sfa.reload.current_account
 
-    entry = DebugLogEntry.last
+    entry = DebugLogEntry.where.not(id: existing_log_ids).sole
     assert_equal "provider_sync_warning", entry.category
     assert_equal "simplefin", entry.provider_key
     assert_equal @family, entry.family

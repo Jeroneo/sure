@@ -28,6 +28,17 @@ class Holding < ApplicationRecord
   scope :with_locked_cost_basis, -> { where(cost_basis_locked: true) }
   scope :with_unlocked_cost_basis, -> { where(cost_basis_locked: false) }
 
+  def self.unowned_snapshots_for(account, provider_holdings)
+    unowned = account.holdings.where(account_provider_id: nil)
+    unowned.where(security_id: provider_holdings.select(:security_id))
+      .or(unowned.where(security_id: provider_holdings.select(:provider_security_id)))
+      .where(<<~SQL.squish)
+        cost_basis_locked OR security_locked OR cost_basis_source = 'manual'
+        OR external_id IS NOT NULL OR provider_security_id IS NOT NULL
+        OR (cost_basis IS NOT NULL AND cost_basis_source IS NULL)
+      SQL
+  end
+
   delegate :ticker, to: :security
 
   def name
@@ -43,9 +54,9 @@ class Holding < ApplicationRecord
 
   # The stored per-share cost when it is a real value:
   # - If locked (user-set), trust the value even if 0 (valid for airdrops)
-  # - Otherwise require positive since providers sometimes return 0 when unknown
+  # - Otherwise require positive, except a source-backed Coinbase calculated zero
   def known_cost_basis
-    cost_basis if cost_basis.present? && (cost_basis_locked? || cost_basis.positive?)
+    cost_basis if cost_basis.present? && (cost_basis_locked? || cost_basis.positive? || verified_coinbase_zero_basis?)
   end
 
   # Returns average cost per share, or nil if unknown.
@@ -56,6 +67,10 @@ class Holding < ApplicationRecord
   def avg_cost
     # Use stored cost_basis if available (eliminates N+1 queries)
     return Money.new(known_cost_basis, currency) if known_cost_basis
+
+    # A clipped or unreconciled Coinbase replay cannot be priced by averaging
+    # whatever positive trades happen to be in the ledger.
+    return nil if account.exclusive_coinbase_crypto_wallet?
 
     # Fallback to calculation for holdings without pre-computed cost_basis
     calculate_avg_cost
@@ -147,11 +162,14 @@ class Holding < ApplicationRecord
   # Also moves all trades for the old security to the new security
   # If the target security already has holdings on some dates, merge by combining qty/amount
   def remap_security!(new_security)
-    return if new_security.id == security_id
-
-    old_security = security
-
     transaction do
+      # Publication resolves the effective security under this same account
+      # lock. Do not move a holding between resolution and publication.
+      Account.lock.find(account_id)
+      reload
+      return if new_security.id == security_id
+
+      old_security = security
       # Find (date, currency) pairs where the new security already has holdings (collision keys)
       # Currency must match to merge - can't combine holdings denominated in different currencies
       collision_keys = account.holdings
@@ -218,15 +236,13 @@ class Holding < ApplicationRecord
   # typically be for real tickers not CUSTOM: ones. A more robust solution would track which
   # trades were moved during remap, but that adds significant complexity for an edge case.
   def reset_security_to_provider!
-    return unless provider_security_id.present?
-
-    current_security = security
-    original_security = provider_security
-
-    # Guard against deleted provider_security (shouldn't happen due to FK, but be safe)
-    return unless original_security.present?
-
     transaction do
+      Account.lock.find(account_id)
+      reload
+      current_security = security
+      original_security = provider_security
+      return unless original_security.present?
+
       # Move trades back (see note above about limitation)
       account.trades.where(security: current_security).update_all(security_id: original_security.id)
 
@@ -244,9 +260,9 @@ class Holding < ApplicationRecord
     reload
   end
 
-  # Check if cost_basis is known (has a source and positive value)
+  # Check for a sourced positive value or a verified Coinbase economic zero.
   def cost_basis_known?
-    cost_basis.present? && cost_basis.positive? && cost_basis_source.present?
+    cost_basis.present? && cost_basis_source.present? && (cost_basis.positive? || verified_coinbase_zero_basis?)
   end
 
   # Human-readable source label for UI display
@@ -257,6 +273,20 @@ class Holding < ApplicationRecord
   end
 
   private
+    # Match the chart's source-backed zero policy without trusting a generic
+    # provider zero or reconstructing cost from transaction receipt marks.
+    def verified_coinbase_zero_basis?
+      return false unless cost_basis&.zero? && cost_basis_source == "calculated" &&
+        account&.exclusive_coinbase_crypto_wallet? && currency == account.currency
+
+      account.entries.where(source: "coinbase", entryable_type: "Trade", date: ..date)
+        .joins("JOIN trades ON trades.id = entries.entryable_id")
+        .where(trades: { security_id: security_id })
+        .where("trades.extra #> '{coinbase,cashless_wallet}' = 'true'::jsonb")
+        .where("trades.extra #>> '{coinbase,accepted_facts_v1,quantity}' ~ '[1-9]'")
+        .exists?
+    end
+
     def amount_in_account_currency
       return amount if currency == account.currency
 

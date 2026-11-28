@@ -45,7 +45,9 @@ class Balance::BaseCalculator
     end
 
     def derive_cash_balance_on_date_from_total(total_balance:, date:)
-      if account.balance_type == :investment
+      if coinbase_cashless_wallet?
+        0
+      elsif account.balance_type == :investment
         total_balance - holdings_value_for_date(date)
       elsif account.balance_type == :cash
         total_balance
@@ -87,7 +89,7 @@ class Balance::BaseCalculator
     end
 
     def flows_for_date(date)
-      entries = sync_cache.get_entries(date)
+      entries = cash_flow_entries(date)
 
       cash_inflows = 0
       cash_outflows = 0
@@ -130,13 +132,28 @@ class Balance::BaseCalculator
     end
 
     def derive_cash_balance(cash_balance, date)
-      entries = sync_cache.get_entries(date)
+      entries = cash_flow_entries(date)
 
       if account.balance_type == :non_cash
         0
       else
         cash_balance + signed_entry_flows(entries)
       end
+    end
+
+    # Settlement facts describe money outside the crypto wallet's subledger.
+    def cash_flow_entries(date)
+      sync_cache.get_entries(date).reject do |entry|
+        entry.trade? && entry.source == "coinbase" &&
+          (entry.entryable.coinbase_wallet_activity? ||
+            (coinbase_cashless_wallet? && entry.external_id.to_s.start_with?("coinbase_txn_", "coinbase_buy_", "coinbase_sell_")))
+      end
+    end
+
+    def coinbase_cashless_wallet?
+      return @coinbase_cashless_wallet if defined?(@coinbase_cashless_wallet)
+
+      @coinbase_cashless_wallet = account.exclusive_coinbase_crypto_wallet?
     end
 
     def derive_non_cash_balance(non_cash_balance, date, direction: :forward)

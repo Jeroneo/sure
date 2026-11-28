@@ -17,6 +17,14 @@ class Sync < ApplicationRecord
 
   scope :ordered, -> { order(created_at: :desc, id: :desc) }
   scope :incomplete, -> { where("syncs.status IN (?)", %w[pending syncing]) }
+  # A completed TR tree may have revalued local positions without reading the broker.
+  scope :for_last_synced_at, -> {
+    where(<<~SQL.squish)
+      CASE WHEN syncs.syncable_type = 'TradeRepublicItem'
+        THEN (syncs.sync_stats::jsonb -> 'tr_broker_sync_skipped') IS DISTINCT FROM 'true'::jsonb
+        ELSE TRUE END
+    SQL
+  }
   # Cancel-requested syncs are excluded so spinners clear immediately and
   # sync_later stops piggybacking new requests onto a dying sync.
   scope :visible, -> { incomplete.where("syncs.created_at > ?", VISIBLE_FOR.ago).where(cancel_requested_at: nil) }
@@ -104,6 +112,7 @@ class Sync < ApplicationRecord
 
       latest = for_syncables(syncables)
         .completed
+        .for_last_synced_at
         .select("DISTINCT ON (syncable_type, syncable_id) syncs.*")
         .order("syncable_type, syncable_id, created_at DESC, id DESC")
         .index_by { |sync| [ sync.syncable_type, sync.syncable_id ] }
@@ -165,6 +174,10 @@ class Sync < ApplicationRecord
 
   def terminal?
     completed? || failed? || stale?
+  end
+
+  def counts_for_last_synced_at?
+    syncable_type != "TradeRepublicItem" || sync_stats&.fetch("tr_broker_sync_skipped", false) != true
   end
 
   def api_error_payload

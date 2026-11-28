@@ -176,8 +176,9 @@ class Holding::PortfolioCache
         # zero-amount holding.  Use qty (the same heuristic as
         # Balance::BaseCalculator) rather than price to avoid blocking
         # non-income zero-price trades such as Questrade journal transfers.
+        # Coinbase wallet placeholders are quantity evidence, not prices.
         trade_prices = (trades_by_security_id[security.id] || [])
-          .reject { |t| t.entryable.qty == 0 }
+          .reject { |t| t.entryable.qty == 0 || t.entryable.coinbase_placeholder_price? }
           .map do |trade|
             PriceWithPriority.new(
               price: Security::Price.new(

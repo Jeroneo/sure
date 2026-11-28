@@ -97,6 +97,7 @@ class Holding::ForwardCalculator
 
       trade_entries.each do |trade_entry|
         trade = trade_entry.entryable
+        next if trade.coinbase_paired_movement?
         security_id = trade.security_id
         previous_quantity = portfolio[security_id] || 0
 

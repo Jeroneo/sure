@@ -1,6 +1,12 @@
 class Account < ApplicationRecord
   include AASM, Syncable, Monetizable, Chartable, Linkable, Enrichable, Anchorable, Reconcileable, TaxTreatable
 
+  class LinkedDeletionConflict < StandardError; end
+
+  # Match deletion's account-before-owner order, even when owner validation
+  # locks the user. The update callback also covers saves without validation.
+  before_validation :reject_legacy_link_to_pending_deletion, if: :assigning_legacy_provider?
+  before_update :reject_legacy_link_to_pending_deletion, if: :assigning_legacy_provider?
   before_validation :assign_default_owner, if: -> { owner_id.blank? }
 
   before_destroy :capture_account_statement_ids_to_move
@@ -704,6 +710,11 @@ class Account < ApplicationRecord
   # transaction the enqueue has not run yet, so it returns nil.
   def destroy_later
     previous_status = with_lock do
+      # A linking transaction may have committed while we waited. Read the
+      # persisted links, including legacy foreign keys, not the caller's cache.
+      if Account.uncached { Account.linked.exists?(id: id) }
+        raise LinkedDeletionConflict, "Cannot schedule a linked account for deletion"
+      end
       status.tap { mark_for_deletion! }
     end
 
@@ -752,6 +763,10 @@ class Account < ApplicationRecord
   end
 
   def current_holdings
+    if (provider = provider_account_for("TradeRepublicAccount"))&.positions_valued?
+      return current_trade_republic_holdings(provider).order(amount: :desc)
+    end
+
     if (provider_snapshot_date = latest_provider_holdings_snapshot_date)
       holdings
         .where.not(account_provider_id: nil)
@@ -769,6 +784,21 @@ class Account < ApplicationRecord
         )
         .order(amount: :desc)
     end
+  end
+
+  def current_trade_republic_holdings(provider)
+    state = provider.position_snapshot.to_h
+    date = state["published_date"]
+    owned = holdings.where(currency: currency, account_provider_id: provider.account_provider.id)
+    # Before the first publication, retain the last legacy provider snapshot.
+    # An explicit empty publication must never fall back to historical rows.
+    if date.nil?
+      return owned.where(date: owned.where(date: ..Date.current).maximum(:date)).where("holdings.qty > 0")
+    end
+    return owned.none if date > Date.current.iso8601
+
+    ids = state.fetch("published_positions", {}).values.filter_map { |row| row["holding_id"] }
+    owned.where(id: ids, date: date).where("holdings.qty > 0")
   end
 
   def latest_provider_holdings_snapshot_date
@@ -891,6 +921,18 @@ class Account < ApplicationRecord
   end
 
   private
+
+    def assigning_legacy_provider?
+      persisted? && ((will_save_change_to_plaid_account_id? && plaid_account_id.present?) ||
+        (will_save_change_to_simplefin_account_id? && simplefin_account_id.present?))
+    end
+
+    def reject_legacy_link_to_pending_deletion
+      return unless Account.lock.find(id).pending_deletion?
+
+      errors.add(:base, "Cannot link an account pending deletion")
+      raise ActiveRecord::RecordInvalid.new(self)
+    end
 
     # perform_later raises (the Sidekiq adapter re-raises RedisClient errors) or
     # returns false (ActiveJob::EnqueueError). Either way the status goes back.

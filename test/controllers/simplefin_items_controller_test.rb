@@ -11,8 +11,9 @@ class SimplefinItemsControllerTest < ActionDispatch::IntegrationTest
       name: "Test Connection",
       access_url: "https://example.com/test_access"
     )
-    # Setup tokens are checked before the claim job runs; keep tests off DNS.
-    Provider::Simplefin.any_instance.stubs(:resolve_addresses).returns([ "93.184.216.34" ])
+    # Keep token validation off DNS without replacing the link-local literal with a public IP.
+    Provider::Simplefin.any_instance.stubs(:resolve_addresses).with("example.com").returns([ "93.184.216.34" ])
+    Provider::Simplefin.any_instance.stubs(:resolve_addresses).with("169.254.169.254").returns([ "169.254.169.254" ])
   end
 
 
@@ -214,6 +215,18 @@ class SimplefinItemsControllerTest < ActionDispatch::IntegrationTest
   test "update rejects a token whose claim URL targets a disallowed address" do
     @simplefin_item.update!(status: :requires_update)
     token = Base64.strict_encode64("http://169.254.169.254/latest/meta-data/")
+    SimplefinConnectionUpdateJob.expects(:perform_later).never
+
+    patch simplefin_item_url(@simplefin_item), params: { simplefin_item: { setup_token: token } }
+
+    assert_response :unprocessable_entity
+    assert_includes response.body, ERB::Util.html_escape(I18n.t("simplefin_items.update.errors.invalid_token"))
+  end
+
+  test "update rejects a token whose HTTPS claim URL resolves to a link-local address" do
+    @simplefin_item.update!(status: :requires_update)
+    token = Base64.strict_encode64("https://metadata.example.test/claim")
+    Provider::Simplefin.any_instance.expects(:resolve_addresses).with("metadata.example.test").once.returns([ "169.254.169.254" ])
     SimplefinConnectionUpdateJob.expects(:perform_later).never
 
     patch simplefin_item_url(@simplefin_item), params: { simplefin_item: { setup_token: token } }

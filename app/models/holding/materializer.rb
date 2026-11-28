@@ -6,6 +6,16 @@ class Holding::Materializer
   # alongside the full @holdings collection. Reduces peak RSS during sync.
   PERSIST_BATCH_SIZE = 2_000
 
+  # Reconcile against the row PostgreSQL actually locks on conflict, not just
+  # the earlier snapshot. A user can commit a manual basis between those steps.
+  UPDATE_WITH_BASIS = Arel.sql(<<~SQL.squish).freeze
+    qty = EXCLUDED.qty, price = EXCLUDED.price, amount = EXCLUDED.amount,
+    updated_at = EXCLUDED.updated_at,
+    cost_basis = CASE WHEN holdings.cost_basis_locked THEN holdings.cost_basis ELSE EXCLUDED.cost_basis END,
+    cost_basis_source = CASE WHEN holdings.cost_basis_locked THEN holdings.cost_basis_source ELSE EXCLUDED.cost_basis_source END
+  SQL
+  private_constant :UPDATE_WITH_BASIS
+
   def initialize(account, strategy:, security_ids: nil)
     @account = account
     @strategy = strategy
@@ -42,6 +52,20 @@ class Holding::Materializer
     @holdings
   end
 
+  # Retain the audit rows, but do not value an unowned and a provider-owned
+  # snapshot for the same security/date as two positions. The balance cache
+  # reads this account's loaded association; restore its normal view afterward.
+  def with_balance_holdings
+    shadowed = shadowed_by_provider(protected_unowned_holdings)
+    if shadowed.exists?
+      association = account.association(:holdings)
+      association.target = account.holdings.where.not(id: shadowed.select(:id)).to_a
+    end
+    yield
+  ensure
+    association&.reset
+  end
+
   private
     attr_reader :account, :strategy, :security_ids
 
@@ -53,6 +77,7 @@ class Holding::Materializer
       return if @holdings.empty?
 
       current_time = Time.now
+      protected_keys = protected_unowned_holdings.pluck(:security_id, :date, :currency).to_set
 
       # Load existing holdings to check locked status and source priority
       existing_holdings_map = load_existing_holdings_map
@@ -64,11 +89,15 @@ class Holding::Materializer
       holdings_buffer_to_upsert_without_cost = []
 
       flush = ->(buf) do
-        account.holdings.upsert_all(buf, unique_by: %i[account_id security_id date currency])
+        options = { unique_by: %i[account_id security_id date currency] }
+        options[:on_duplicate] = UPDATE_WITH_BASIS if buf.equal?(holdings_buffer_to_upsert_with_cost)
+        account.holdings.upsert_all(buf, **options)
         buf.clear
       end
 
       @holdings.each do |holding|
+        next if protected_keys.include?([ holding.security_id, holding.date, holding.currency ])
+
         key = holding_key(holding)
         existing = existing_holdings_map[key]
 
@@ -186,21 +215,29 @@ class Holding::Materializer
     # Currency is not part of the match: providers can report a position in its own currency while
     # calculated rows are always in the account currency, and keeping both counts the position twice.
     def cleanup_shadowed_calculated_holdings
-      deleted_count = account.holdings
-        .where(account_provider_id: nil)
-        .where(<<~SQL)
+      deleted_count = shadowed_by_provider(removable_unowned_holdings).delete_all
+
+      Rails.logger.info("Cleaned up #{deleted_count} calculated holdings shadowed by provider snapshots") if deleted_count > 0
+    end
+
+    def shadowed_by_provider(scope)
+      scope.where(<<~SQL, detached: AccountProvider::DETACHED_TRADE_REPUBLIC_HOLDING_IDS)
           EXISTS (
             SELECT 1
             FROM holdings provider_holdings
+            JOIN accounts snapshot_account ON snapshot_account.id = provider_holdings.account_id
             WHERE provider_holdings.account_id = holdings.account_id
               AND provider_holdings.security_id = holdings.security_id
               AND provider_holdings.date = holdings.date
-              AND provider_holdings.account_provider_id IS NOT NULL
+              AND (
+                provider_holdings.account_provider_id IS NOT NULL
+                OR (
+                  jsonb_exists(snapshot_account.locked_attributes -> :detached, provider_holdings.id::text)
+                  AND NOT COALESCE(jsonb_exists(snapshot_account.locked_attributes -> :detached, holdings.id::text), false)
+                )
+              )
           )
         SQL
-        .delete_all
-
-      Rails.logger.info("Cleaned up #{deleted_count} calculated holdings shadowed by provider snapshots") if deleted_count > 0
     end
 
     def cleanup_stale_calculated_rows_on_latest_provider_snapshot
@@ -214,8 +251,8 @@ class Holding::Materializer
         .pluck(:security_id)
       return if provider_security_ids.empty?
 
-      deleted_count = account.holdings
-        .where(account_provider_id: nil, date: provider_snapshot_date, security_id: provider_security_ids)
+      deleted_count = removable_unowned_holdings
+        .where(date: provider_snapshot_date, security_id: provider_security_ids)
         .delete_all
 
       Rails.logger.info("Cleaned up #{deleted_count} stale calculated holdings on latest provider snapshot date") if deleted_count > 0
@@ -223,6 +260,30 @@ class Holding::Materializer
 
     def holding_key(holding)
       [ holding.account_id || account.id, holding.security_id, holding.date, holding.currency ]
+    end
+
+    # Only guard securities with evidence of a Coinbase/TR position in this
+    # account. Elsewhere a basis lock must not stop ordinary market repricing.
+    # Neither asserted basis nor a retained provider identity makes an unowned
+    # row expendable. The same predicate governs upsert and all cleanup paths.
+    def protected_unowned_holdings
+      links = account.account_providers.where(provider_type: %w[CoinbaseAccount TradeRepublicAccount])
+      owned = account.holdings.where(account_provider_id: links.select(:id))
+      unowned = account.holdings.where(account_provider_id: nil)
+      live = Holding.unowned_snapshots_for(account, owned)
+      detached = unowned.where(<<~SQL.squish, provider_key: AccountProvider::DETACHED_TRADE_REPUBLIC_HOLDING_IDS, manual_key: AccountProvider::DETACHED_TRADE_REPUBLIC_MANUAL_IDS)
+        EXISTS (
+          SELECT 1 FROM accounts
+          WHERE accounts.id = holdings.account_id
+            AND (jsonb_exists(accounts.locked_attributes -> :provider_key, holdings.id::text)
+              OR jsonb_exists(accounts.locked_attributes -> :manual_key, holdings.id::text))
+        )
+      SQL
+      live.or(detached)
+    end
+
+    def removable_unowned_holdings
+      account.holdings.where(account_provider_id: nil).where.not(id: protected_unowned_holdings.select(:id))
     end
 
     # Returns the most recent provider-supplied cost_basis for the given holding's
@@ -310,11 +371,10 @@ class Holding::Materializer
       # If there are no securities in the portfolio, only delete non-provider holdings
       if portfolio_security_ids.empty?
         Rails.logger.info("Clearing non-provider holdings (no securities from trades)")
-        account.holdings.where(account_provider_id: nil).delete_all
+        removable_unowned_holdings.delete_all
       else
         # Keep provider holdings and holdings for known securities within date range
-        deleted_count = account.holdings
-          .where(account_provider_id: nil)
+        deleted_count = removable_unowned_holdings
           .delete_by("date < ? OR security_id NOT IN (?)", account.start_date, portfolio_security_ids)
         Rails.logger.info("Purged #{deleted_count} stale holdings") if deleted_count > 0
       end
