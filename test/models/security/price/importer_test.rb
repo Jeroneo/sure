@@ -425,6 +425,80 @@ class Security::Price::ImporterTest < ActiveSupport::TestCase
     assert db_prices.all? { |p| p.provisional == false }, "All prices from provider should not be provisional"
   end
 
+  test "crypto live candle refreshes until a later closed-day fetch" do
+    Security::Price.delete_all
+    @security.update!(ticker: "BTCEUR", exchange_operating_mic: "BNCX")
+    first_day = Date.new(2026, 11, 21) # Saturday: crypto trades on weekends too
+
+    travel_to Time.utc(2026, 11, 21, 12) do
+      @provider.expects(:fetch_security_prices).twice.returns(
+        provider_success_response([ OpenStruct.new(date: first_day, price: 100, currency: "EUR") ]),
+        provider_success_response([ OpenStruct.new(date: first_day, price: 110, currency: "EUR") ])
+      )
+      2.times do |iteration|
+        Security::Price::Importer.new(security: @security, security_provider: @provider,
+          start_date: first_day, end_date: first_day).import_provider_prices
+        price = Security::Price.find_by!(security: @security, date: first_day)
+        assert_equal [ 100, 110 ][iteration], price.price
+        assert price.provisional
+      end
+    end
+
+    travel_to Time.utc(2026, 11, 22, 12) do
+      @provider.expects(:fetch_security_prices).once.returns(provider_success_response([
+        OpenStruct.new(date: first_day, price: 120, currency: "EUR"),
+        OpenStruct.new(date: first_day + 1.day, price: 130, currency: "EUR")
+      ]))
+      Security::Price::Importer.new(security: @security, security_provider: @provider,
+        start_date: first_day, end_date: first_day + 1.day).import_provider_prices
+
+      closed = Security::Price.find_by!(security: @security, date: first_day)
+      current = Security::Price.find_by!(security: @security, date: first_day + 1.day)
+      assert_equal 120, closed.price
+      assert_not closed.provisional
+      assert_equal 130, current.price
+      assert current.provisional
+    end
+  end
+
+  test "crypto preserves accepted database price even when provider supplies current quote" do
+    Security::Price.delete_all
+    @security.update!(ticker: "BTCEUR", exchange_operating_mic: "BNCX")
+    travel_to Time.utc(2026, 11, 23, 12) do
+      today = Date.current
+      Security::Price.create!(security: @security, date: today - 1.day, price: 90, currency: "EUR", provisional: true)
+      Security::Price.create!(security: @security, date: today, price: 123, currency: "EUR", provisional: false)
+      @provider.expects(:fetch_security_prices).once.returns(provider_success_response([
+        OpenStruct.new(date: today - 1.day, price: 100, currency: "EUR"),
+        OpenStruct.new(date: today, price: 200, currency: "EUR")
+      ]))
+      Security::Price::Importer.new(security: @security, security_provider: @provider,
+        start_date: today - 1.day, end_date: today).import_provider_prices
+
+      accepted = Security::Price.find_by!(security: @security, date: today)
+      assert_equal 123, accepted.price
+      assert_not accepted.provisional
+    end
+  end
+
+  test "clearing crypto cache replaces an accepted current price with a provisional quote" do
+    Security::Price.delete_all
+    @security.update!(ticker: "BTCEUR", exchange_operating_mic: "BNCX")
+    travel_to Time.utc(2026, 11, 23, 12) do
+      today = Date.current
+      Security::Price.create!(security: @security, date: today, price: 123, currency: "EUR", provisional: false)
+      @provider.expects(:fetch_security_prices).once.returns(provider_success_response([
+        OpenStruct.new(date: today, price: 200, currency: "EUR")
+      ]))
+      Security::Price::Importer.new(security: @security, security_provider: @provider,
+        start_date: today, end_date: today, clear_cache: true).import_provider_prices
+
+      price = Security::Price.find_by!(security: @security, date: today)
+      assert_equal 200, price.price
+      assert price.provisional
+    end
+  end
+
   test "marks gap-filled weekend prices as provisional" do
     Security::Price.delete_all
 
@@ -680,6 +754,25 @@ class Security::Price::ImporterTest < ActiveSupport::TestCase
       assert_equal 155, today_price.price, "Gap-fill should use recent provider price, not stale old price"
       # Should be provisional since gap-filled for recent weekday
       assert today_price.provisional, "Current weekday gap-filled price should be provisional"
+    end
+  end
+
+  test "explicit crypto history fetch refreshes an old provisional without rewriting accepted rows" do
+    travel_to Time.utc(2026, 11, 27, 18) do
+      security = Security.create!(ticker: "ETHEUR", exchange_operating_mic: "BNCX")
+      manual = security.prices.create!(date: Date.new(2026, 11, 9), price: 95, currency: "EUR", provisional: false)
+      stale = security.prices.create!(date: manual.date.next_day, price: 95, currency: "EUR", provisional: true)
+      accepted = manual.attributes
+      @provider.expects(:fetch_security_prices).with(symbol: "ETHEUR", exchange_operating_mic: "BNCX",
+        start_date: get_provider_fetch_start_date(stale.date), end_date: stale.date).returns(provider_success_response([
+          OpenStruct.new(date: manual.date, price: 400, currency: "EUR"),
+          OpenStruct.new(date: stale.date, price: 110, currency: "EUR")
+        ]))
+
+      assert_equal 1, Security::Price::Importer.new(security: security, security_provider: @provider,
+        start_date: manual.date, end_date: stale.date).import_provider_prices
+      assert_equal accepted, manual.reload.attributes
+      assert_equal [ 110.to_d, false ], stale.reload.attributes.values_at("price", "provisional")
     end
   end
 

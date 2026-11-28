@@ -1,3 +1,7 @@
+require "set"
+require "time"
+require "timeout"
+
 class Provider::Coinbase
   include HTTParty
   extend SslConfigurable
@@ -6,9 +10,50 @@ class Provider::Coinbase
   class AuthenticationError < Error; end
   class RateLimitError < Error; end
   class ApiError < Error; end
+  class ResourceUnavailable < ApiError; end
+  class PaginationError < Error; end
 
   # CDP API base URL
   API_BASE_URL = "https://api.coinbase.com".freeze
+  PAGE_SIZE = 100
+  MAX_PAGES = 150
+  MAX_PAGE_BYTES = 2 * 1024 * 1024
+  MAX_RETRY_DELAY = 5
+
+  # One shared budget per import, or per standalone paginated call.
+  class PaginationBudget
+    MAX_REQUESTS = 300
+    MAX_BYTES = 32 * 1024 * 1024
+    MAX_SECONDS = 180
+    MAX_RETRIES = 2
+
+    def initialize
+      @deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + MAX_SECONDS
+      @requests = @bytes = @retries = 0
+    end
+
+    def remaining_time
+      remaining = @deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      raise PaginationError, "Coinbase pagination time budget exhausted" unless remaining.positive?
+      remaining
+    end
+
+    def request!
+      raise PaginationError, "Coinbase pagination request budget exhausted" if @requests >= MAX_REQUESTS
+      @requests += 1
+    end
+
+    def consume_bytes!(size)
+      @bytes += size
+      raise PaginationError, "Coinbase pagination byte budget exhausted" if @bytes > MAX_BYTES
+    end
+
+    def reserve_retry!(delay)
+      return false if @retries >= MAX_RETRIES || @requests >= MAX_REQUESTS || delay >= remaining_time
+      @retries += 1
+      true
+    end
+  end
 
   base_uri API_BASE_URL
   default_options.merge!({ timeout: 30 }.merge(httparty_ssl_options))
@@ -26,8 +71,9 @@ class Provider::Coinbase
   end
 
   # Get all accounts (wallets)
-  def get_accounts
-    paginated_get("/v2/accounts")
+  def get_accounts(budget: PaginationBudget.new)
+    # Enumerate every wallet; empty wallets count toward pagination too.
+    paginated_get("/v2/accounts", limit: nil, budget: budget)
   end
 
   # Get single account details
@@ -36,18 +82,18 @@ class Provider::Coinbase
   end
 
   # Get transactions for an account
-  def get_transactions(account_id, limit: 100)
-    paginated_get("/v2/accounts/#{account_id}/transactions", limit: limit)
+  def get_transactions(account_id, limit: 100, budget: PaginationBudget.new)
+    wallet_history(account_id, "transactions", limit, budget)
   end
 
   # Get buy transactions for an account
-  def get_buys(account_id, limit: 100)
-    paginated_get("/v2/accounts/#{account_id}/buys", limit: limit)
+  def get_buys(account_id, limit: 100, budget: PaginationBudget.new)
+    wallet_history(account_id, "buys", limit, budget)
   end
 
   # Get sell transactions for an account
-  def get_sells(account_id, limit: 100)
-    paginated_get("/v2/accounts/#{account_id}/sells", limit: limit)
+  def get_sells(account_id, limit: 100, budget: PaginationBudget.new)
+    wallet_history(account_id, "sells", limit, budget)
   end
 
   # Get deposits for an account
@@ -84,6 +130,13 @@ class Provider::Coinbase
 
   private
 
+    def wallet_history(account_id, resource, limit, budget)
+      unless account_id.is_a?(String) && account_id.match?(/\A[A-Za-z0-9_-]{1,128}\z/)
+        raise PaginationError, "Invalid Coinbase wallet ID"
+      end
+      paginated_get("/v2/accounts/#{account_id}/#{resource}", limit: limit, budget: budget)
+    end
+
     def get(path, params: {})
       url = path
       url += "?#{params.to_query}" if params.any?
@@ -91,44 +144,117 @@ class Provider::Coinbase
       # Use self.class.get to inherit class-level SSL and timeout defaults
       response = self.class.get(
         url,
-        headers: auth_headers("GET", path)
+        headers: auth_headers("GET", path),
+        follow_redirects: false
       )
 
       handle_response(response)
     end
 
-    def paginated_get(path, limit: 100)
-      results = []
-      next_uri = nil
-      fetched = 0
+    def paginated_get(path, limit: 100, budget: PaginationBudget.new)
+      unless limit.nil? || (limit.is_a?(Integer) && limit >= 0)
+        raise ArgumentError, "limit must be a nonnegative integer or nil"
+      end
+      return [] if limit == 0
 
-      loop do
-        if next_uri
-          # Parse the next_uri to get just the path
-          uri = URI.parse(next_uri)
-          current_path = uri.path
-          current_path += "?#{uri.query}" if uri.query
-        else
-          current_path = path
+      results = []
+      seen = Set.new
+      target = "#{path}?limit=#{PAGE_SIZE}"
+
+      MAX_PAGES.times do
+        target, key = pagination_target(target, path)
+        raise PaginationError, "Coinbase pagination loop detected" unless seen.add?(key)
+
+        page = fetch_page(target, path, budget, first_page: seen.one?)
+        rows = page.is_a?(Hash) ? page["data"] : nil
+        pagination = page.is_a?(Hash) ? page["pagination"] : nil
+        unless rows.is_a?(Array) && rows.size <= PAGE_SIZE && rows.all?(Hash) &&
+            pagination.is_a?(Hash) && pagination.key?("next_uri")
+          raise PaginationError, "Malformed Coinbase pagination response"
         end
 
-        # Use self.class.get to inherit class-level SSL and timeout defaults
-        response = self.class.get(
-          current_path,
-          headers: auth_headers("GET", current_path.split("?").first)
-        )
+        target = pagination["next_uri"]
+        pagination_target(target, path) unless target.nil? # Also validate links on deliberately limited reads.
+        results.concat(rows)
+        return results.first(limit) if limit && results.size >= limit
+        return results if target.nil?
+      end
+      raise PaginationError, "Coinbase pagination page budget exhausted"
+    end
 
-        data = handle_response(response)
-        results.concat(data["data"] || [])
-        fetched += (data["data"] || []).size
-
-        break if fetched >= limit
-        break unless data.dig("pagination", "next_uri")
-
-        next_uri = data.dig("pagination", "next_uri")
+    def pagination_target(target, expected_path)
+      unless target.is_a?(String) && target.bytesize <= 4096 && target.ascii_only? &&
+          !target.match?(/[\x00-\x20\x7f\\]|%(?![0-9a-fA-F]{2})/)
+        raise PaginationError, "Malformed Coinbase pagination target"
       end
 
-      results.first(limit)
+      uri = URI.parse(target)
+      if uri.absolute?
+        unless uri.is_a?(URI::HTTPS) && uri.host&.downcase == "api.coinbase.com" && uri.port == 443 && !uri.userinfo
+          raise PaginationError, "Foreign Coinbase pagination target"
+        end
+      elsif uri.host || !target.start_with?("/") || target.start_with?("//")
+        raise PaginationError, "Foreign or relative Coinbase pagination target"
+      end
+
+      unless uri.path == expected_path && !uri.fragment && uri.query && !uri.query.empty?
+        raise PaginationError, "Unexpected Coinbase pagination path or query"
+      end
+      # Compare decoded query pairs for loops, but send the original cursor unchanged.
+      [ "#{uri.path}?#{uri.query}", URI.decode_www_form(uri.query).sort ]
+    rescue URI::InvalidURIError, ArgumentError
+      raise PaginationError, "Malformed Coinbase pagination target"
+    end
+
+    def fetch_page(target, path, budget, first_page:)
+      retried = false
+      loop do
+        budget.request!
+        body = +"".b
+        response = Timeout.timeout(budget.remaining_time, PaginationError, "Coinbase pagination time budget exhausted") do
+          self.class.get(target, headers: auth_headers("GET", path), follow_redirects: false,
+            max_retries: 0, stream_body: true) do |fragment|
+            chunk = fragment.to_s
+            budget.consume_bytes!(chunk.bytesize)
+            if body.bytesize + chunk.bytesize > MAX_PAGE_BYTES
+              raise PaginationError, "Coinbase pagination response exceeds page byte budget"
+            end
+            body << chunk.b
+          end
+        end
+        budget.remaining_time
+
+        case response.code
+        when 200..299
+          return JSON.parse(body)
+        when 401
+          raise AuthenticationError, "Coinbase authorization failed"
+        when 403, 404
+          raise ResourceUnavailable, "Coinbase pagination resource unavailable: #{response.code}" if first_page
+          raise ApiError, "Coinbase pagination API error: #{response.code}"
+        when 429
+          delay = retry_delay(response.headers["Retry-After"])
+          unless !retried && delay && delay <= MAX_RETRY_DELAY && budget.reserve_retry!(delay)
+            raise RateLimitError, "Coinbase rate limit exceeded (bounded retry unavailable)"
+          end
+          retried = true
+          sleep(delay)
+        else
+          raise ApiError, "Coinbase pagination API error: #{response.code}"
+        end
+      end
+    rescue JSON::ParserError
+      raise PaginationError, "Malformed Coinbase pagination JSON"
+    end
+
+    def retry_delay(header)
+      backoff = 1 + rand * 0.5
+      return backoff if header.nil?
+
+      seconds = header.match?(/\A\d+\z/) ? header.to_i : Time.httpdate(header) - Time.now
+      [ backoff, seconds ].max
+    rescue ArgumentError
+      nil
     end
 
     # Parses a PEM EC private key, normalizing literal \n sequences to real

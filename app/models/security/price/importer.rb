@@ -87,6 +87,7 @@ class Security::Price::Importer
       is_provisional = db_price&.provisional
 
       # Choose price and currency from the same source to avoid mismatches
+      chosen_from_db = !clear_cache && !is_provisional && has_db_price
       chosen_price, chosen_currency = if clear_cache || is_provisional
         # For provisional/cache clear: only use provider price, let gap-fill handle missing
         # This ensures stale DB values don't persist when provider has no weekend data
@@ -114,7 +115,8 @@ class Security::Price::Importer
         date: date,
         has_provider_price: has_provider_price,
         used_locf: used_locf,
-        existing_provisional: db_price&.provisional
+        existing_provisional: db_price&.provisional,
+        chosen_from_db: chosen_from_db
       )
 
       {
@@ -239,9 +241,16 @@ class Security::Price::Importer
     end
 
     def has_refetchable_provisional_prices?
-      Security::Price.where(security_id: security.id, date: start_date..end_date)
-                     .refetchable_provisional(lookback_days: PROVISIONAL_LOOKBACK_DAYS)
-                     .exists?
+      refetchable_provisional_prices(start_date).exists?
+    end
+
+    def refetchable_provisional_prices(from_date)
+      prices = Security::Price.where(security_id: security.id, date: from_date..end_date)
+      # Unlike market holidays, missing crypto closes should be retried even
+      # when the requested dates are outside the recent repair window.
+      return prices.where(provisional: true) if security.crypto?
+
+      prices.refetchable_provisional(lookback_days: PROVISIONAL_LOOKBACK_DAYS)
     end
 
     def expected_count
@@ -271,10 +280,7 @@ class Security::Price::Importer
     def effective_start_date
       return start_date if clear_cache
 
-      refetchable_dates = Security::Price.where(security_id: security.id, date: clamped_start_date..end_date)
-                                         .refetchable_provisional(lookback_days: PROVISIONAL_LOOKBACK_DAYS)
-                                         .pluck(:date)
-                                         .to_set
+      refetchable_dates = refetchable_provisional_prices(clamped_start_date).pluck(:date).to_set
 
       (clamped_start_date..end_date).detect do |d|
         !db_prices.key?(d) || refetchable_dates.include?(d)
@@ -326,17 +332,21 @@ class Security::Price::Importer
         .pick(:price)
     end
 
-    def determine_provisional_status(date:, has_provider_price:, used_locf:, existing_provisional:)
+    def determine_provisional_status(date:, has_provider_price:, used_locf:, existing_provisional:, chosen_from_db: false)
+      # Binance's current UTC-day candle is still open, unless the value was
+      # already accepted in the database rather than chosen from the provider.
+      if has_provider_price && !chosen_from_db && security.crypto? && date == Time.current.utc.to_date
+        return true
+      end
+
       # Provider returned real price => NOT provisional
       return false if has_provider_price
 
-      # Gap-filled (LOCF) => provisional if recent (including weekends)
+      # A carried crypto mark is never evidence of that day's close.
+      # Other gap fills are provisional only if recent (including weekends).
       # Weekend prices inherit uncertainty from Friday and get fixed via cascade
       # when the next weekday sync fetches correct Friday price
-      if used_locf
-        is_recent = date >= PROVISIONAL_LOOKBACK_DAYS.days.ago.to_date
-        return is_recent
-      end
+      return security.crypto? || date >= PROVISIONAL_LOOKBACK_DAYS.days.ago.to_date if used_locf
 
       # Otherwise preserve existing status
       existing_provisional || false
@@ -349,10 +359,17 @@ class Security::Price::Importer
 
       rows_with_timestamps = rows.map { |row| row.merge(updated_at: now) }
 
+      # Check the current row at the unique-key conflict, not the cached row
+      # used for gap-fill. A quote may have been accepted during the fetch.
+      on_duplicate = clear_cache ? :update : Arel.sql(<<~SQL.squish)
+        price = EXCLUDED.price, provisional = EXCLUDED.provisional, updated_at = EXCLUDED.updated_at
+        WHERE security_prices.provisional
+      SQL
       rows_with_timestamps.each_slice(batch_size) do |batch|
         ids = Security::Price.upsert_all(
           batch,
           unique_by: %i[security_id date currency],
+          on_duplicate: on_duplicate,
           returning: [ "id" ]
         )
         total_upsert_count += ids.count

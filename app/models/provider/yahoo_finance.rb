@@ -41,16 +41,9 @@ class Provider::YahooFinance < Provider
   # Minimum delay between requests to avoid rate limiting (in seconds)
   MIN_REQUEST_INTERVAL = 0.5
 
-  # Pool of modern browser user-agents to rotate through
-  # Based on https://github.com/ranaroussi/yfinance/pull/2277
-  # UPDATED user-agents string on 2026-02-27 with current versions of browsers (Chrome 145, Firefox 148, Safari 26)
-  USER_AGENTS = [
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 Edg/145.0.0.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:148.0) Gecko/20100101 Firefox/148.0"
-  ].freeze
+  # Keep one honest client identity across chart, authentication and health calls.
+  # Rotating browser identities can be rejected with HTTP 429 even at low volume.
+  DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; Sure)".freeze
 
   def initialize
     # Yahoo Finance doesn't require an API key but we may want to add proxy support later
@@ -562,7 +555,7 @@ class Provider::YahooFinance < Provider
     end
 
     def base_url
-      ENV["YAHOO_FINANCE_URL"] || "https://query1.finance.yahoo.com"
+      ENV["YAHOO_FINANCE_URL"].presence || "https://query2.finance.yahoo.com"
     end
 
     # ================================
@@ -936,8 +929,7 @@ class Provider::YahooFinance < Provider
         faraday.request :json
         faraday.response :raise_error
 
-        # Yahoo Finance requires common browser headers to avoid blocking
-        # Rotate user-agents to reduce rate limiting (based on yfinance PR #2277)
+        # A stable API-client identity avoids browser-identity rejection.
         faraday.headers["User-Agent"] = random_user_agent
         faraday.headers["Accept"] = "application/json"
         faraday.headers["Accept-Language"] = "en-US,en;q=0.9"
@@ -951,7 +943,7 @@ class Provider::YahooFinance < Provider
     end
 
     def random_user_agent
-      USER_AGENTS.sample
+      ENV["YAHOO_FINANCE_USER_AGENT"].presence || DEFAULT_USER_AGENT
     end
 
     def max_retries

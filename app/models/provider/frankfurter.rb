@@ -51,15 +51,10 @@ class Provider::Frankfurter < Provider
         Rate.new(date: date, from: from, to: to, rate: 1.0)
       else
         body = get_json("/rate/#{from}/#{to}", "date" => date.to_s)
-        raise Error, "Unexpected Frankfurter response shape" unless body.is_a?(Hash) && body["rate"]
-
-        begin
-          parsed_date = Date.parse(body["date"].to_s)
-        rescue Date::Error => e
-          raise Error, "Invalid date in Frankfurter response: #{e.message}"
-        end
-
-        Rate.new(date: parsed_date, from: from, to: to, rate: body["rate"].to_f)
+        rate = parse_rate(body, from: from)
+        raise Error, "Unexpected quote currency in Frankfurter response" unless rate.to == to
+        raise Error, "Future date in Frankfurter response" if rate.date > date
+        rate
       end
     end
   end
@@ -138,13 +133,27 @@ class Provider::Frankfurter < Provider
       raise Error, "Unexpected Frankfurter response shape (expected an array)" unless body.is_a?(Array)
 
       body.filter_map do |entry|
-        next nil unless entry.is_a?(Hash) && entry["quote"] == to
-
-        rate_value = entry["rate"]
-        next nil if rate_value.nil?
-
-        Rate.new(date: Date.parse(entry["date"].to_s), from: from, to: to, rate: rate_value.to_f)
+        # Check the original base even on rows for another quote currency.
+        rate = parse_rate(entry, from: from)
+        raise Error, "Date outside requested range in Frankfurter response" unless (start_date..end_date).cover?(rate.date)
+        rate if rate.to == to
       end.sort_by(&:date)
+    end
+
+    def parse_rate(entry, from:)
+      raise Error, "Unexpected Frankfurter rate response shape" unless entry.is_a?(Hash)
+      base, quote, date, value = entry.values_at("base", "quote", "date", "rate")
+      raise Error, "Unexpected base currency in Frankfurter response" unless base == from
+      unless quote.is_a?(String) && quote.match?(/\A[A-Z]{3}\z/)
+        raise Error, "Invalid quote currency in Frankfurter response"
+      end
+      unless date.is_a?(String) && date.match?(/\A\d{4}-\d{2}-\d{2}\z/)
+        raise Error, "Invalid date in Frankfurter response"
+      end
+      rate = value.to_f if value.is_a?(Numeric)
+      raise Error, "Invalid rate in Frankfurter response" unless rate&.finite? && rate.positive?
+
+      Rate.new(date: Date.iso8601(date), from: base, to: quote, rate: rate)
     rescue Date::Error => e
       raise Error, "Invalid date in Frankfurter response: #{e.message}"
     end

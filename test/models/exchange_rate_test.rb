@@ -68,6 +68,51 @@ class ExchangeRateTest < ActiveSupport::TestCase
     assert_nil ExchangeRate.find_or_fetch_rate(from: "USD", to: "EUR", date: Date.current, cache: true)
   end
 
+  test "cache-only point and batch lookups accept exact and recent prior rates but refuse missing rates" do
+    date = Date.current
+    ExchangeRate.where(from_currency: %w[CHF GBP JPY], to_currency: "EUR").delete_all
+    exact = ExchangeRate.create!(from_currency: "CHF", to_currency: "EUR", date: date, rate: "0.8")
+    prior = ExchangeRate.create!(from_currency: "GBP", to_currency: "EUR", date: date - 5, rate: "1.2")
+    ExchangeRate.create!(from_currency: "JPY", to_currency: "EUR", date: date - 6, rate: "0.01")
+    ExchangeRate.create!(from_currency: "JPY", to_currency: "EUR", date: date + 1, rate: "0.02")
+    ExchangeRate.expects(:provider).never
+
+    ExchangeRate.with_cached_rates do
+      assert_equal exact, ExchangeRate.find_or_fetch_rate(from: "CHF", to: "EUR", date: date, cache: false)
+      assert_equal prior, ExchangeRate.find_or_fetch_rate(from: "GBP", to: "EUR", date: date)
+      assert_equal({ "CHF" => exact.rate, "GBP" => prior.rate }, ExchangeRate.rates_for(%w[CHF GBP CHF], to: "EUR", date: date))
+      assert_raises ExchangeRate::Provided::MissingCachedRate do
+        ExchangeRate.rates_for(%w[CHF JPY], to: "EUR", date: date)
+      end
+    end
+  end
+
+  test "cache-only scopes nest and restore ordinary fetching after a refusal" do
+    date = Date.current
+    ExchangeRate.where(from_currency: "CHF", to_currency: "EUR").delete_all
+    pair = { from: "CHF", to: "EUR", date: date }
+    response = provider_success_response(OpenStruct.new(**pair, rate: 0.8))
+    @provider.expects(:fetch_exchange_rate).with(**pair).twice.returns(response)
+
+    assert_raises ExchangeRate::Provided::MissingCachedRate do
+      ExchangeRate.with_cached_rates do
+        assert_raises ExchangeRate::Provided::MissingCachedRate do
+          ExchangeRate.with_cached_rates { Money.new(100, "CHF").exchange_to("EUR", date: date) }
+        end
+        # A separate thread can fetch without weakening the enclosing scope.
+        reader = Thread.new { ExchangeRate.find_or_fetch_rate(**pair, cache: false) }
+        assert reader.join(5), "ordinary FX lookup did not finish"
+        assert_equal 0.8, reader.value.rate
+        ExchangeRate.find_or_fetch_rate(**pair)
+      ensure
+        reader&.kill&.join if reader&.alive?
+      end
+    end
+
+    assert_equal({ "CHF" => 0.8 }, ExchangeRate.rates_for([ "CHF" ], to: "EUR", date: date))
+    assert_equal 0.8, ExchangeRate.find_by!(from_currency: "CHF", to_currency: "EUR", date: date).rate
+  end
+
   test "reuses nearest cached rate within lookback window instead of calling provider" do
     # Simulate a rate saved under Friday's date when Saturday is requested
     friday = 1.day.ago.to_date

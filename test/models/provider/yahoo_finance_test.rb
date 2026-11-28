@@ -780,17 +780,16 @@ class Provider::YahooFinanceTest < ActiveSupport::TestCase
   end
 
   # ================================
-  #     User-Agent Rotation Tests
+  #     User-Agent Identity Tests
   # ================================
 
-  test "random_user_agent returns value from USER_AGENTS pool" do
+  test "Yahoo client uses the stable compatible default identity" do
     user_agent = @provider.send(:random_user_agent)
-    assert_includes Provider::YahooFinance::USER_AGENTS, user_agent
+    assert_equal "Mozilla/5.0 (compatible; Sure)", user_agent
   end
 
-  test "USER_AGENTS contains multiple modern browser user-agents" do
-    assert Provider::YahooFinance::USER_AGENTS.length >= 5
-    assert Provider::YahooFinance::USER_AGENTS.all? { |ua| ua.include?("Mozilla") }
+  test "Yahoo client identity does not rotate between calls" do
+    assert_equal [ Provider::YahooFinance::DEFAULT_USER_AGENT ], 10.times.map { @provider.send(:random_user_agent) }.uniq
   end
 
   # ================================

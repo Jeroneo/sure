@@ -1,7 +1,20 @@
 module ExchangeRate::Provided
   extend ActiveSupport::Concern
 
+  # Distinct from Money::ConversionError: valuation callers may rescue that
+  # error and continue with parity or skip the unconverted amount.
+  class MissingCachedRate < StandardError; end
+
   class_methods do
+    # Fiber-local (and thread-isolated) so unrelated lookups can still fetch.
+    def with_cached_rates
+      previous = Thread.current[:exchange_rate_cache_only]
+      Thread.current[:exchange_rate_cache_only] = true
+      yield
+    ensure
+      Thread.current[:exchange_rate_cache_only] = previous
+    end
+
     def provider
       provider = ENV["EXCHANGE_RATE_PROVIDER"].presence || Setting.exchange_rate_provider
       registry = Provider::Registry.for_concept(:exchange_rates)
@@ -25,6 +38,10 @@ module ExchangeRate::Provided
                   .order(date: :desc)
                   .first
       return nearest if nearest.present?
+
+      if Thread.current[:exchange_rate_cache_only]
+        raise MissingCachedRate, "Missing cached FX rate for #{from}/#{to} on #{date}"
+      end
 
       return nil unless provider.present? # No provider configured (some self-hosted apps)
 
@@ -56,7 +73,7 @@ module ExchangeRate::Provided
     end
 
     # Batch-fetches exchange rates for multiple source currencies.
-    # Returns a hash mapping each currency to its numeric rate, defaulting to 1 when unavailable.
+    # Defaults to 1 when unavailable, except in a cache-only scope where a miss raises.
     def rates_for(currencies, to:, date: Date.current)
       unique_currencies = currencies.uniq
       return {} if unique_currencies.empty?
@@ -82,7 +99,7 @@ module ExchangeRate::Provided
 
       still_missing = missing - nearest_rates.keys
 
-      # Only hit the provider for currencies with no cached rate at all
+      # On a cache miss, the point lookup enforces the scope before resolving a provider.
       fetched_rates = still_missing.each_with_object({}) do |currency, map|
         rate = find_or_fetch_rate(from: currency, to: to, date: date)
         map[currency] = rate if rate

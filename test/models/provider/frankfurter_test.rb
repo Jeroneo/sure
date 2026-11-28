@@ -185,6 +185,37 @@ class Provider::FrankfurterTest < ActiveSupport::TestCase
     assert_instance_of Provider::Frankfurter::Error, response.error
   end
 
+  test "fetch_exchange_rates rejects a wrong original base even when a genuine quote is also present" do
+    date = Date.new(2026, 11, 28)
+    genuine = { "date" => date.to_s, "base" => "USD", "quote" => "EUR", "rate" => 0.8 }
+    [ { "base" => "CHF" }, { "base" => "EUR", "quote" => "USD" }, { "base" => nil } ].each do |wrong_pair|
+      stub_range(from: "USD", to: "EUR", start_date: date, end_date: date, body: [ genuine, genuine.merge(wrong_pair) ])
+      assert_invalid_response @provider.fetch_exchange_rates(from: "USD", to: "EUR", start_date: date, end_date: date), wrong_pair.inspect
+    end
+  end
+
+  test "fetch_exchange_rates rejects malformed quote, date and rates instead of coercing them" do
+    date = Date.new(2026, 11, 28)
+    genuine = { "date" => date.to_s, "base" => "USD", "quote" => "EUR", "rate" => 0.8 }
+    invalid_rows = [ nil, genuine.except("quote"), genuine.merge("quote" => []),
+      genuine.merge("date" => "2026-11-28 trailing text"), genuine.merge("date" => "2026-02-30"),
+      genuine.merge("date" => (date + 1).to_s) ]
+    invalid_rows += [ nil, "0.8junk", 0, -0.8, Float::INFINITY, Float::NAN ].map { |rate| genuine.merge("rate" => rate) }
+    invalid_rows.each do |invalid|
+      stub_range(from: "USD", to: "EUR", start_date: date, end_date: date, body: [ invalid ])
+      assert_invalid_response @provider.fetch_exchange_rates(from: "USD", to: "EUR", start_date: date, end_date: date), invalid.inspect
+    end
+  end
+
+  test "fetch_exchange_rate rejects a wrong pair, future date or malformed rate" do
+    date = Date.new(2026, 11, 28)
+    genuine = { "date" => date.to_s, "base" => "USD", "quote" => "EUR", "rate" => 0.8 }
+    [ { "base" => "CHF" }, { "quote" => "CAD" }, { "date" => (date + 1).to_s }, { "rate" => "0.8junk" } ].each do |invalid|
+      stub_rate(from: "USD", to: "EUR", date: date, body: genuine.merge(invalid))
+      assert_invalid_response @provider.fetch_exchange_rate(from: "USD", to: "EUR", date: date), invalid.inspect
+    end
+  end
+
   test "fetch_exchange_rates fails without raising on a network error" do
     @provider.stubs(:get_json).raises(Faraday::ConnectionFailed.new("connection refused"))
 
@@ -230,6 +261,12 @@ class Provider::FrankfurterTest < ActiveSupport::TestCase
   end
 
   private
+
+    def assert_invalid_response(response, message)
+      assert_not response.success?, message
+      assert_instance_of Provider::Frankfurter::Error, response.error
+      assert_nil response.data
+    end
 
     def stub_rate(from:, to:, date:, body:)
       @provider.stubs(:get_json)
