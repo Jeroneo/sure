@@ -21,19 +21,21 @@ class CoinbaseItem < ApplicationRecord
   has_many :coinbase_accounts, dependent: :destroy
   has_many :accounts, through: :coinbase_accounts
 
+  before_destroy :lock_wallets_for_destroy, prepend: true
+
   scope :active, -> { where(scheduled_for_deletion: false) }
   scope :syncable, -> { active }
   scope :ordered, -> { order(created_at: :desc) }
   scope :needs_update, -> { where(status: :requires_update) }
 
-  def import_latest_coinbase_data
+  def import_latest_coinbase_data(admitted_roster: nil, &block)
     provider = coinbase_provider
     unless provider
       Rails.logger.error "CoinbaseItem #{id} - Cannot import: credentials not configured"
       raise StandardError.new("Coinbase credentials not configured")
     end
 
-    CoinbaseItem::Importer.new(self, coinbase_provider: provider).import
+    CoinbaseItem::Importer.new(self, coinbase_provider: provider).import(admitted_roster:, &block)
   rescue => e
     Rails.logger.error "CoinbaseItem #{id} - Failed to import data: #{e.message}"
     raise
@@ -63,6 +65,8 @@ class CoinbaseItem < ApplicationRecord
         Rails.logger.info "CoinbaseItem #{id} - processing coinbase_account #{coinbase_account.id}"
         result = CoinbaseAccount::Processor.new(coinbase_account).process
         results << { coinbase_account_id: coinbase_account.id, success: true, result: result }
+      rescue CoinbaseAccount::BasisProjector::MissingSettlementFx
+        raise # Preserve the typed failure if the locked read loses the preflight rate.
       rescue => e
         Rails.logger.error "CoinbaseItem #{id} - Failed to process account #{coinbase_account.id}: #{e.message}"
         Rails.logger.error e.backtrace.first(5).join("\n")
@@ -73,11 +77,11 @@ class CoinbaseItem < ApplicationRecord
     results
   end
 
-  def schedule_account_syncs(parent_sync: nil, window_start_date: nil, window_end_date: nil)
-    return [] if accounts.empty?
-
+  def schedule_account_syncs(account_ids:, parent_sync: nil, window_start_date: nil, window_end_date: nil)
     results = []
-    accounts.visible.each do |account|
+    accounts.visible.where(id: account_ids).each do |account|
+      next unless account.exclusive_coinbase_crypto_wallet?
+
       begin
         account.sync_later(
           parent_sync: parent_sync,
@@ -169,4 +173,13 @@ class CoinbaseItem < ApplicationRecord
       institution_color: "#0052FF"
     )
   end
+
+  private
+    def lock_wallets_for_destroy
+      # DestroyJob runs after the enqueue-time lock is gone. Use publication's
+      # item -> sorted source wallets order before any dependent destroy runs.
+      self.class.where(id: id).lock.pick(:id)
+      coinbase_accounts.reorder(:id).lock.pluck(:id)
+      coinbase_accounts.reset
+    end
 end

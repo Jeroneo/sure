@@ -1,37 +1,53 @@
 # Processes Coinbase account data to create/update Holdings records.
 # Each Coinbase wallet is a single holding of one cryptocurrency.
 class CoinbaseAccount::HoldingsProcessor
-  def initialize(coinbase_account)
-    @coinbase_account = coinbase_account
+  Mark = Data.define(:binding, :price, :amount, :stored_quote)
+
+  def initialize(coinbase_account, account: nil, link_id: nil, mark: nil, locked: false)
+    @coinbase_account, @account, @link_id, @mark, @locked = coinbase_account, account, link_id, mark, locked
   end
 
+  # Read-only preflight. Do not take a holding, account, or item lock here.
+  def prepare_mark(provider, governed:)
+    binding = mark_binding
+    return Mark.new(binding, 0.to_d, 0.to_d, nil) if quantity.zero?
+
+    native = positive_decimal(native_amount)
+    return Mark.new(binding, native / quantity, native, nil) if native && quantity.positive?
+
+    quote = stored_quote
+    return Mark.new(binding, quote.price, (quantity * quote.price).round(2), quote.attributes) if quote
+
+    provider = provider.call if provider.respond_to?(:call)
+    spot = provider&.get_spot_price("#{crypto_code}-#{native_currency}")
+    if spot.is_a?(Hash) && spot.fetch("base", crypto_code) == crypto_code && spot.fetch("currency", native_currency) == native_currency
+      price = positive_decimal(spot["amount"])
+    end
+    if !price && governed
+      raise CoinbaseAccount::ActivityWriter::Conflict, "Coinbase current holding valuation unavailable"
+    end
+    price ||= 0.to_d
+    Mark.new(binding, price, (quantity * price).round(2), nil)
+  end
+
+  def validate_prepared_mark!
+    quote = Security::Price.lock.find_by(id: @mark.stored_quote.fetch("id")) if @mark.stored_quote
+    unless @mark.binding == mark_binding && (!@mark.stored_quote || quote&.attributes == @mark.stored_quote)
+      raise CoinbaseAccount::ActivityWriter::Conflict, "Coinbase staged valuation inputs changed; refresh again"
+    end
+  end
+
+  # The setup controller also calls this entrypoint. It must not bypass the
+  # same ownership, roster and mark preflight as normal account processing.
   def process
-    Rails.logger.info(
-      "CoinbaseAccount::HoldingsProcessor - Processing coinbase_account #{coinbase_account.id}: " \
-      "account=#{account&.id || 'nil'} accountable_type=#{account&.accountable_type || 'nil'} " \
-      "quantity=#{quantity} crypto=#{crypto_code}"
-    )
+    return CoinbaseAccount::Processor.new(coinbase_account).process unless @mark
 
-    unless account&.accountable_type == "Crypto"
-      Rails.logger.info("CoinbaseAccount::HoldingsProcessor - Skipping: not a Crypto account")
-      return
-    end
+    validate_prepared_mark!
+    return if quantity.zero? && !previous_holding
 
-    if quantity.zero?
-      Rails.logger.info("CoinbaseAccount::HoldingsProcessor - Skipping: quantity is zero")
-      return
-    end
-
-    # Resolve the security for this cryptocurrency
-    security = resolve_security
-    unless security
-      Rails.logger.warn("CoinbaseAccount::HoldingsProcessor - Skipping: could not resolve security for #{crypto_code}")
-      return
-    end
-
-    # Get price from market data or calculate from native_balance if available
-    current_price = fetch_current_price || 0
-    amount = calculate_amount(current_price)
+    security = provider_security
+    current_price = @mark.price
+    amount = @mark.amount
 
     Rails.logger.info(
       "CoinbaseAccount::HoldingsProcessor - Importing holding for #{coinbase_account.id}: " \
@@ -45,11 +61,11 @@ class CoinbaseAccount::HoldingsProcessor
       quantity: quantity,
       amount: amount,
       currency: native_currency,
-      date: Date.current,
+      date: @mark.binding.first,
       price: current_price,
       cost_basis: nil, # Coinbase doesn't provide cost basis in basic API
-      external_id: "coinbase_#{coinbase_account.account_id}_#{Date.current}",
-      account_provider_id: coinbase_account.account_provider&.id,
+      external_id: "coinbase_#{coinbase_account.account_id}_#{@mark.binding.first}",
+      account_provider_id: @link_id,
       source: "coinbase",
       delete_future_holdings: false
     )
@@ -60,22 +76,34 @@ class CoinbaseAccount::HoldingsProcessor
     )
 
     holding
-  rescue => e
-    Rails.logger.error("CoinbaseAccount::HoldingsProcessor - Error: #{e.message}")
-    Rails.logger.error(e.backtrace.first(5).join("\n"))
-    nil
+  end
+
+  def native_currency
+    @native_currency ||= native_balance&.fetch("currency", nil) || account.currency
+  end
+
+  def provider_security
+    @provider_security ||= previous_holding&.provider_security || previous_holding&.security || resolve_security
+  end
+
+  def effective_security
+    previous_holding&.security || provider_security
+  end
+
+  def existing_current!(id)
+    holding = previous_holding
+    unless holding&.id == id && holding.currency == account.currency
+      raise CoinbaseAccount::ActivityWriter::Conflict, "Requested Coinbase holding is not the current native snapshot"
+    end
+    holding
   end
 
   private
 
-    attr_reader :coinbase_account
+    attr_reader :coinbase_account, :account
 
     def import_adapter
       @import_adapter ||= Account::ProviderImportAdapter.new(account)
-    end
-
-    def account
-      coinbase_account.current_account
     end
 
     def quantity
@@ -86,33 +114,28 @@ class CoinbaseAccount::HoldingsProcessor
       @crypto_code ||= coinbase_account.currency.to_s.upcase
     end
 
-    def native_currency
-      # Get native currency from Coinbase (USD, EUR, GBP, etc.) or fall back to account currency
-      @native_currency ||= coinbase_account.raw_payload&.dig("native_balance", "currency") ||
-                           account&.currency ||
-                           "USD"
+    def previous_holding
+      return @previous_holding if defined?(@previous_holding)
+
+      scope = account.holdings.where(account_provider_id: @link_id)
+        .where("date <= ?", observation_date).where("external_id LIKE ?", "coinbase\\_#{ActiveRecord::Base.sanitize_sql_like(coinbase_account.account_id)}\\_%")
+        .order(date: :desc, id: :asc)
+      @previous_holding = (@locked ? scope.lock : scope).first
+    end
+
+    def ticker
+      crypto_code.include?(":") ? crypto_code : "CRYPTO:#{crypto_code}"
+    end
+
+    def mapped_security
+      Security.find_by(ticker: "#{crypto_code}#{native_currency}", exchange_operating_mic: "BNCX") ||
+        Security.find_by(ticker: ticker, exchange_operating_mic: "XCBS")
     end
 
     def resolve_security
-      # Use CRYPTO: prefix to distinguish from stock tickers
-      # This matches SimpleFIN's handling of crypto assets
-      ticker = crypto_code.include?(":") ? crypto_code : "CRYPTO:#{crypto_code}"
-
-      # Try to resolve via Security::Resolver first
-      begin
-        Security::Resolver.new(ticker).resolve
-      rescue => e
-        Rails.logger.warn(
-          "CoinbaseAccount::HoldingsProcessor - Resolver failed for #{ticker}: " \
-          "#{e.class} - #{e.message}; creating offline security"
-        )
-        # Fall back to creating an offline security
-        Security.find_or_initialize_by(ticker: ticker).tap do |sec|
-          sec.offline = true if sec.respond_to?(:offline=) && sec.offline != true
-          sec.name = crypto_name if sec.name.blank?
-          sec.exchange_operating_mic = "XCBS" # Coinbase exchange MIC
-          sec.save! if sec.changed?
-        end
+      mapped_security || Security.find_or_create_by!(ticker: ticker, exchange_operating_mic: "XCBS") do |security|
+        security.offline = true
+        security.name = crypto_name
       end
     end
 
@@ -123,44 +146,39 @@ class CoinbaseAccount::HoldingsProcessor
         crypto_code
     end
 
-    def fetch_current_price
-      # Try to get price from Coinbase's native_balance (USD equivalent) if available
-      native_amount = coinbase_account.raw_payload&.dig("native_balance", "amount")
-      if native_amount.present? && quantity > 0
-        return (native_amount.to_d / quantity).round(8)
-      end
+    def native_balance
+      return if Array(coinbase_account.raw_transactions_payload&.fetch("source_wallets", nil)).many?
 
-      # Fetch spot price from Coinbase API in native currency
-      provider = coinbase_provider
-      if provider
-        spot_data = provider.get_spot_price("#{crypto_code}-#{native_currency}")
-        if spot_data && spot_data["amount"].present?
-          price = spot_data["amount"].to_d
-          Rails.logger.info(
-            "CoinbaseAccount::HoldingsProcessor - Fetched spot price for #{crypto_code}: #{price} #{native_currency}"
-          )
-          return price
-        end
-      end
-
-      # Fall back to Security's latest price if available
-      if (security = resolve_security)
-        latest_price = security.prices.order(date: :desc).first
-        return latest_price.price if latest_price.present?
-      end
-
-      # If no price available, return nil
-      Rails.logger.warn("CoinbaseAccount::HoldingsProcessor - No price available for #{crypto_code}")
-      nil
+      coinbase_account.raw_payload&.fetch("native_balance", nil)
     end
 
-    def coinbase_provider
-      coinbase_account.coinbase_item&.coinbase_provider
+    def native_amount
+      native_balance&.fetch("amount", nil)
     end
 
-    def calculate_amount(price)
-      return 0 unless price && price > 0
+    def positive_decimal(value)
+      number = BigDecimal(value.to_s, exception: false)
+      number if number&.finite? && number.positive?
+    end
 
-      (quantity * price).round(2)
+    def mark_security
+      previous_holding&.security || mapped_security
+    end
+
+    def mark_binding
+      [ observation_date, account.id, @link_id, coinbase_account.account_id, crypto_code, native_currency, quantity, native_amount,
+        previous_holding&.id, previous_holding&.provider_security_id, mark_security&.id ]
+    end
+
+    def stored_quote
+      mark_security&.prices&.find_by(date: observation_date, currency: native_currency, provisional: false)&.then do |quote|
+        quote if positive_decimal(quote.price)
+      end
+    end
+
+    # The receipt-day bucket is not a provider as-of timestamp. Use the
+    # closed-history UTC boundary only for the governed assets.
+    def observation_date
+      CoinbaseItem::Importer::HISTORY_CURRENCIES.include?(crypto_code) ? Time.current.utc.to_date : Date.current
     end
 end

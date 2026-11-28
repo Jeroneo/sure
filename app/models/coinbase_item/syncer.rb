@@ -22,9 +22,17 @@ class CoinbaseItem::Syncer
       return
     end
 
-    # Phase 2: Import data from Coinbase API
+    # Fetch and preflight first, then commit cache, FX and financial replay
+    # together. Keep child scheduling outside that transaction.
     sync.update!(status_text: I18n.t("coinbase_item.syncer.importing_accounts")) if sync.respond_to?(:status_text)
-    coinbase_item.import_latest_coinbase_data
+    processed_routes = []
+    coinbase_item.import_latest_coinbase_data do |publications|
+      sync.update!(status_text: I18n.t("coinbase_item.syncer.processing_accounts")) if sync.respond_to?(:status_text)
+      publications.each do |wallet, account, route, mark|
+        CoinbaseAccount::Processor.new(wallet).publish_prepared!(account, route, mark)
+        processed_routes << route
+      end
+    end
 
     # Phase 3: Check account setup status and collect sync statistics
     sync.update!(status_text: I18n.t("coinbase_item.syncer.checking_configuration")) if sync.respond_to?(:status_text)
@@ -33,7 +41,6 @@ class CoinbaseItem::Syncer
     collect_setup_stats(sync, provider_accounts: coinbase_item.coinbase_accounts.to_a)
 
     unlinked_accounts = coinbase_item.coinbase_accounts.left_joins(:account_provider).where(account_providers: { id: nil })
-    linked_accounts = coinbase_item.coinbase_accounts.joins(:account_provider).joins(:account).merge(Account.visible)
 
     if unlinked_accounts.any?
       coinbase_item.update!(pending_account_setup: true)
@@ -42,21 +49,9 @@ class CoinbaseItem::Syncer
       coinbase_item.update!(pending_account_setup: false)
     end
 
-    # Phase 4: Process holdings for linked accounts only
-    if linked_accounts.any?
-      sync.update!(status_text: I18n.t("coinbase_item.syncer.processing_accounts")) if sync.respond_to?(:status_text)
-      coinbase_item.process_accounts
-
-      # Phase 5: Schedule balance calculations for linked accounts
+    if processed_routes.any?
       sync.update!(status_text: I18n.t("coinbase_item.syncer.calculating_balances")) if sync.respond_to?(:status_text)
-      coinbase_item.schedule_account_syncs(
-        parent_sync: sync,
-        window_start_date: sync.window_start_date,
-        window_end_date: sync.window_end_date
-      )
-
-      # Phase 6: Collect trade statistics
-      account_ids = linked_accounts.map { |ca| ca.current_account&.id }.compact
+      account_ids = schedule_published_accounts(processed_routes, sync)
       collect_transaction_stats(sync, account_ids: account_ids, source: "coinbase") if account_ids.any?
     end
   end
@@ -67,6 +62,28 @@ class CoinbaseItem::Syncer
   end
 
   private
+    def schedule_published_accounts(routes, sync)
+      options = { parent_sync: sync, window_start_date: sync.window_start_date, window_end_date: sync.window_end_date }
+      Account.transaction do
+        accounts = Account.visible.where(id: routes.map(&:account_id)).order(:id).lock.to_a.index_by(&:id)
+        links = AccountProvider.where(id: routes.map(&:link_id)).order(:id).lock.to_a.index_by(&:id)
+        governed, ordinary = routes.select do |route|
+          account = accounts[route.account_id]
+          link = links[route.link_id]
+          account && link&.account_id == account.id && link.provider_type == "CoinbaseAccount" && link.provider_id == route.wallet_id &&
+            account.accountable_type == "Crypto" && account.family_id == coinbase_item.family_id &&
+            !account.plaid_account_id && !account.simplefin_account_id && account.account_providers.ids == [ link.id ]
+        end.partition { |route| CoinbaseItem::Importer::HISTORY_CURRENCIES.include?(route.asset) }
+
+        if governed.any?
+          results = coinbase_item.schedule_account_syncs(account_ids: governed.map(&:account_id), **options)
+          raise "Coinbase balance scheduling failed" if results.any? { |result| !result.fetch(:success) }
+        end
+        ordinary.each { |route| accounts.fetch(route.account_id).sync_later(**options) }
+        (governed + ordinary).map(&:account_id)
+      end
+    end
+
     # Marks the sync as failed with an error message.
     # Mirrors SimplefinItem::Syncer#mark_failed for consistent failure handling.
     #

@@ -12,8 +12,9 @@ module CoinbaseItem::Unlinking
     results = []
 
     coinbase_accounts.find_each do |provider_account|
-      links = AccountProvider.where(provider_type: CoinbaseAccount.name, provider_id: provider_account.id).to_a
-      link_ids = links.map(&:id)
+      scope = AccountProvider.where(provider_type: CoinbaseAccount.name, provider_id: provider_account.id).order(:id)
+      routes = scope.pluck(:id, :account_id).to_h
+      link_ids = routes.keys
       result = {
         provider_account_id: provider_account.id,
         name: provider_account.name,
@@ -21,19 +22,21 @@ module CoinbaseItem::Unlinking
       }
       results << result
 
-      next if dry_run
+      next if dry_run || link_ids.empty?
 
       begin
-        ActiveRecord::Base.transaction do
-          # Detach holdings for any provider links found
-          if link_ids.any?
-            Holding.where(account_provider_id: link_ids).update_all(account_provider_id: nil)
+        AccountProvider.transaction(requires_new: true) do
+          wallet_ids = CoinbaseAccount.lock_link_wallets!(provider_account.id)
+          Account.where(id: routes.values).order(:id).lock.pluck(:id)
+          AccountProvider.where(id: link_ids).order(:id).lock.pluck(:id)
+
+          # Reread routes, not just IDs: a link can move in place while we wait.
+          links = AccountProvider.uncached { scope.to_a }
+          if wallet_ids.empty? || links.to_h { |link| [ link.id, link.account_id ] } != routes
+            raise ActiveRecord::RecordNotDestroyed, "Coinbase links changed while unlinking; try again"
           end
 
-          # Destroy all provider links
-          links.each do |ap|
-            ap.destroy!
-          end
+          links.each(&:destroy!) # The dependent callback detaches holdings.
         end
       rescue StandardError => e
         Rails.logger.warn(
