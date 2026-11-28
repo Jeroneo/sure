@@ -10,9 +10,11 @@ This fork starts from Sure `v0.7.6-hotfix.1`, upstream commit `4b549c6e72c98d763
 - Preserve manual valuation and ownership boundaries. Bind closed history and gain displays to activity/publication lineage; withhold stale gains after changed source facts until the current processor and history publication establish a coherent generation.
 - Serialize or reject stale links, relinks, unlinks, remapping and concurrent publication; preserve unrelated accounts and concurrent manual-basis edits.
 
+Governed Coinbase accounts require explicit source-cohort admission and, where applicable, a verified forward-basis migration. Wallet discovery alone does not grant publication authority. For an existing installation, qualify against its actual current holdings and source generation before enabling ordinary refresh; never erase a holding or overwrite a current mark to fit an older migration. Deployment-specific data migration tools and private account inputs are not included in this fork.
+
 ## Trade Republic
 
-- Respect server-issued authentication expiry and require normal reauthentication. No PIN persistence or automatic token renewal. Fence stale login generations and bind QR polling/cancellation to the actual challenge.
+- Respect server-issued authentication expiry and require normal reauthentication. No PIN persistence, unattended re-login or expiry-triggered sync jobs. Ordinary short-lived broker session refresh remains part of the connector. Fence stale login generations and bind QR polling/cancellation to the actual challenge.
 - Prefer standard market prices; accept broker fallback only with valid positive finite price, actual currency/date and eligible prior-only FX. Current repricing is not fresh broker activity or historical portfolio reconstruction.
 - Capture and route the whole position group and cash before atomic current-position/balance publication. Refuse stale routes, partial groups and failed first-buy empties. Preserve edited, excluded, locked and reconciled records; equivalent replay retains protected native fields and conflicting replay rolls back siblings. Legacy ISIN rematching checks protected entries and trades before updates.
 - The additive position-snapshot migration requires explicit migration and rollback tests on isolated data before any deployment.

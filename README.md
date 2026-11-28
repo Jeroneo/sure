@@ -1,3 +1,16 @@
+## Customized Sure fork
+
+This fork maintains a reviewable feature-commit series on upstream Sure **v0.7.6-hotfix.1** (`4b549c6e72c98d76352cd0645bca585e012ce424`). It is not affiliated with or endorsed by the upstream projects. Original attribution and licensing are retained below.
+
+- [Custom fixes and behavior contracts](docs/custom/CUSTOMIZATIONS.md)
+- [Setup, Docker build and tests](docs/custom/SETUP.md)
+- [Future upgrades and conflict-resolution checklist](docs/custom/UPGRADING.md)
+- [Optional physical-gold adapter](contrib/physical-gold/README.md)
+
+Existing governed Coinbase wallets require a separately validated source-cohort/basis migration; installing this fork does not implicitly admit financial evidence or run a historical repair. Trade Republic retains normal interactive authentication but has no expiry-triggered synchronization or unattended re-login.
+
+---
+
 [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue)](https://deepwiki.com/we-promise/sure)
 [![View performance data on Skylight](https://badges.skylight.io/typical/s6PEZSKwcklL.svg)](https://oss.skylight.io/app/applications/s6PEZSKwcklL)
 [![Dosu](https://raw.githubusercontent.com/dosu-ai/assets/main/dosu-badge.svg)](https://app.dosu.dev/a72bdcfd-15f5-4edc-bd85-ea0daa6c3adc/ask)
