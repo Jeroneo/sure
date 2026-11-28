@@ -10,7 +10,7 @@ class TradeRepublicQrLoginTest < ApplicationSystemTestCase
 
     pending = Provider::TradeRepublicClient::Result.new(data: {
       "status" => "pending",
-      "pending_login_b64" => "pending",
+      "pending_login_b64" => pending_challenge,
       "qr_code_payload" => "https://example.com/qr"
     })
     Provider::TradeRepublicClient.any_instance.stubs(:initiate_qr_login).returns(pending)
@@ -40,7 +40,7 @@ class TradeRepublicQrLoginTest < ApplicationSystemTestCase
   end
 
   test "cancelling a QR login while it is still starting leaves no login behind" do
-    pending = Provider::TradeRepublicClient::Result.new(data: { "status" => "pending", "pending_login_b64" => "pending" })
+    pending = Provider::TradeRepublicClient::Result.new(data: { "status" => "pending", "pending_login_b64" => pending_challenge })
     # Trade Republic answers slowly, so the cancel is sent while the login starts.
     Provider::TradeRepublicClient.any_instance.stubs(:initiate_qr_login).with { sleep 1.5 }.returns(pending)
 
@@ -57,8 +57,7 @@ class TradeRepublicQrLoginTest < ApplicationSystemTestCase
   end
 
   test "cancelling a QR login that was already running when the page loaded" do
-    @item.update!(pending_login_state: "pending", status: :requires_update)
-    Provider::TradeRepublicClient.any_instance.stubs(:login_stage).returns("qr_pending")
+    @item.update!(pending_login_state: pending_challenge, status: :requires_update)
 
     visit accounts_path
 
@@ -72,8 +71,7 @@ class TradeRepublicQrLoginTest < ApplicationSystemTestCase
   end
 
   test "cancelling a running QR login in Settings brings back the credentials form" do
-    @item.update!(pending_login_state: "pending", status: :requires_update)
-    Provider::TradeRepublicClient.any_instance.stubs(:login_stage).returns("qr_pending")
+    @item.update!(pending_login_state: pending_challenge, status: :requires_update)
 
     visit settings_providers_path
     find("summary", text: "Trade Republic").click
@@ -87,7 +85,20 @@ class TradeRepublicQrLoginTest < ApplicationSystemTestCase
     assert_nil @item.reload.pending_login_state
   end
 
+  def after_teardown
+    super
+    # The remote Grid has a shared PID budget; retire the browser after its
+    # normal Capybara reset instead of carrying renderers into the next case.
+    page.quit if ENV["SELENIUM_REMOTE_URL"].present?
+  end
+
   private
+
+    def pending_challenge
+      @pending_challenge ||= Base64.strict_encode64(JSON.generate(
+        "challenge_id" => "test-qr-challenge", "session_blob" => "test-qr-cookies", "expires_at" => 2.minutes.from_now.iso8601
+      ))
+    end
 
     def card
       "##{ActionView::RecordIdentifier.dom_id(@item)}"

@@ -6,6 +6,7 @@ export default class extends Controller {
     initiateUrl: String,
     pollUrl: String,
     cancelUrl: String,
+    challengeRef: String,
     returnUrl: String,
     autoPoll: { type: Boolean, default: false },
     loadingText: String,
@@ -24,7 +25,8 @@ export default class extends Controller {
     this.stopped = false;
     this.pollRequest = null;
     this.retryCount = 0;
-    if (this.autoPollValue) {
+    this.challengeRef = this.challengeRefValue;
+    if (this.autoPollValue && this.challengeRef) {
       this.polling = true;
       this.startedAt = Date.now();
       this.panelTarget.hidden = false;
@@ -47,6 +49,7 @@ export default class extends Controller {
     this.stopped = false;
     this.polling = true;
     this.retryCount = 0;
+    this.challengeRef = "";
     this.startedAt = Date.now();
     this.panelTarget.hidden = false;
     this.setButtonLabel(this.cancelTextValue);
@@ -55,22 +58,23 @@ export default class extends Controller {
 
     let initiation = null;
     try {
-      // A cancel waits for this request: sent earlier, it would be overtaken
-      // by the login this request stores.
+      // A cancel during initiation also needs the reference from this response.
       initiation = fetch(this.initiateUrlValue, {
         method: "POST",
-        headers: { ...this.headers(), Accept: "text/vnd.turbo-stream.html" },
+        headers: this.headers(),
         credentials: "same-origin",
         body: this.body(),
+      }).then(async (response) => {
+        if (!response.ok)
+          throw new Error(`QR login initiation failed: ${response.status}`);
+        const result = await this.jsonResponse(response);
+        if (!result.challenge_ref) throw new Error("Missing QR challenge reference");
+        return result;
       });
       this.initiation = initiation;
-      const response = await initiation;
+      const result = await initiation;
       if (this.stopped) return;
-      if (!response.ok)
-        throw new Error(`QR login initiation failed: ${response.status}`);
-
-      const result = await response.json();
-      if (this.stopped) return;
+      this.challengeRef = result.challenge_ref;
       this.renderQr(result);
 
       await this.poll();
@@ -83,29 +87,31 @@ export default class extends Controller {
 
   async poll() {
     if (this.stopped) return;
+    this.pollRequest?.abort();
+    const request = new AbortController();
+    this.pollRequest = request;
 
     try {
-      this.pollRequest?.abort();
-      this.pollRequest = new AbortController();
       const response = await fetch(this.pollUrlValue, {
         method: "POST",
         headers: { ...this.headers(), Accept: "application/json" },
         credentials: "same-origin",
-        body: this.body(),
-        signal: this.pollRequest.signal,
+        body: this.body(this.challengeRef),
+        signal: request.signal,
       });
       const result = await this.jsonResponse(response);
+      if (this.stopped || this.pollRequest !== request) return;
       if (!response.ok) {
         const error = new Error(result.error || "QR login failed");
         error.retryable =
-          result.retryable === true || this.retryableStatus(response.status);
+          result.retryable ?? this.retryableStatus(response.status);
         throw error;
       }
 
       this.retryCount = 0;
       this.renderQr(result);
 
-      if (result.status !== "pending") {
+      if (result.status === "ok") {
         this.statusTarget.textContent = this.successTextValue;
         // "replace" forces a fetch; an advance visit to the same path with only
         // a new #anchor is treated as a same-page scroll and never reloads.
@@ -113,9 +119,15 @@ export default class extends Controller {
         return;
       }
 
+      if (result.status !== "pending") {
+        const message = result.status === "duplicate_connection" ? result.error : null;
+        this.showError(new Error("QR login was not accepted"), message);
+        return;
+      }
+
       this.schedulePoll(this.nextPollDelay(result));
     } catch (error) {
-      if (this.stopped || error.name === "AbortError") return;
+      if (this.stopped || this.pollRequest !== request || error.name === "AbortError") return;
 
       if (
         this.isRetryableError(error) &&
@@ -127,7 +139,7 @@ export default class extends Controller {
         this.showError(error);
       }
     } finally {
-      this.pollRequest = null;
+      if (this.pollRequest === request) this.pollRequest = null;
     }
   }
 
@@ -170,13 +182,13 @@ export default class extends Controller {
     }
   }
 
-  showError(error) {
+  showError(error, message) {
     if (this.stopped) return;
     console.warn("[Trade Republic] QR login failed", error);
     this.polling = false;
     this.setButtonLabel(this.loginTextValue);
     this.buttonTarget.disabled = false;
-    this.statusTarget.textContent = this.errorTextValue;
+    this.statusTarget.textContent = message || this.errorTextValue;
   }
 
   toggle(event) {
@@ -195,19 +207,27 @@ export default class extends Controller {
     this.polling = false;
     this.panelTarget.hidden = true;
     this.codeTarget.replaceChildren();
-    // A login started before the server confirms the cancellation would be
-    // cleared by it, so the button stays disabled until then.
+    // Keep the UI disabled until cancellation of this challenge is resolved.
     this.buttonTarget.disabled = true;
     this.setButtonLabel(this.loginTextValue);
 
     try {
-      await this.initiation?.catch(() => {});
+      const initiated = await this.initiation?.catch(() => null);
+      const challengeRef = this.challengeRef || initiated?.challenge_ref;
+      if (!challengeRef) {
+        this.buttonTarget.disabled = false;
+        return;
+      }
       const response = await fetch(this.cancelUrlValue, {
         method: "POST",
         headers: { ...this.headers(), Accept: "text/vnd.turbo-stream.html" },
         credentials: "same-origin",
-        body: this.body(),
+        body: this.body(challengeRef),
       });
+      if (response.status === 409) {
+        this.buttonTarget.disabled = false;
+        return;
+      }
       if (!response.ok)
         throw new Error(`QR login cancellation failed: ${response.status}`);
 
@@ -270,9 +290,11 @@ export default class extends Controller {
     };
   }
 
-  body() {
+  body(challengeRef) {
     const csrfToken =
       document.querySelector("meta[name='csrf-token']")?.content || "";
-    return new URLSearchParams({ authenticity_token: csrfToken });
+    const body = new URLSearchParams({ authenticity_token: csrfToken });
+    if (challengeRef) body.set("challenge_ref", challengeRef);
+    return body;
   }
 }

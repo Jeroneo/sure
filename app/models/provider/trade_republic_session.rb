@@ -114,15 +114,13 @@ class Provider::TradeRepublicSession
     def refresh_session_if_needed
       return if Time.current < @session_expires_at
 
+      unauthenticated = @cookies["tr_refresh"].blank? && @cookies["tr_session"].blank?
       response = request(Net::HTTP::Get, "/api/v1/auth/web/session", body: nil, headers: {})
-      response.value
+      # A missing pre-login session is expected. WAF, throttle and network
+      # failures must retain their type rather than provoking a false logout.
+      Provider::TradeRepublicClient.new(phone_number: phone_number)
+        .check_session_response!(response, allow_unauthenticated: unauthenticated)
       @session_expires_at = 290.seconds.from_now
-    rescue Net::HTTPClientException
-      # Authentication endpoints may be called before a session exists.
-      @session_expires_at = 290.seconds.from_now
-    rescue Net::HTTPFatalError, Net::HTTPRetriableError => e
-      raise Provider::TradeRepublicClient::TransientProviderError,
-        "Trade Republic session refresh failed: #{e.class}"
     end
 
     def update_cookies(response)

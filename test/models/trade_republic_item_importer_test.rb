@@ -7,6 +7,49 @@ class TradeRepublicItemImporterTest < ActiveSupport::TestCase
     @item.trade_republic_accounts.destroy_all
   end
 
+  { "missing items" => "{}", "invalid items" => '{"items":[null]}',
+    "invalid cursor envelope" => '{"items":[],"cursors":[]}',
+    "invalid continuation" => '{"items":[],"cursors":{"after":false}}',
+    "empty terminal" => '{"items":[],"cursors":{}}' }.each do |page, payload|
+    test "timeline backfill distinguishes #{page} from a valid continuation" do
+      client = Provider::TradeRepublicClient.new(phone_number: nil, pin: nil)
+      known = { "id" => "latest", "timestamp" => "2026-11-01" }
+      older = { "id" => "cached-event", "timestamp" => "2026-10-01" }
+      states = {
+        "timelineTransactions" => { "newest_event_id" => "latest", "backfill_cursor" => "older",
+          "backfill_failures" => Provider::TradeRepublicClient::MAX_TIMELINE_BACKFILL_FAILURES - 1 },
+        "timelineActivityLog" => { "newest_event_id" => "latest" }
+      }
+      @item.update!(timeline_cursors: states, newest_event_id: "latest")
+      portfolio = @item.trade_republic_accounts.create!(kind: "portfolio", trade_republic_account_id: "DE1234", currency: "EUR",
+        raw_timeline_payload: [ older, known ])
+      session = stub(websocket_headers: {}, cookies_blob: @item.session_blob)
+      account_response = Net::HTTPOK.new("1.1", "200", "OK")
+      account_response.stubs(:body).returns('{"securitiesAccountNumber":"DE1234"}')
+      session.expects(:get).with("/api/v2/auth/account").returns(account_response)
+      client.stubs(:new_session).returns(session)
+      socket = mock
+      socket.expects(:connect).returns(socket)
+      socket.stubs(:send_text)
+      socket.expects(:receive).times(6).returns("connected", '1 A {"amount":"1"}', '2 A {"positions":[]}',
+        "3 A #{JSON.generate(items: [ known ])}", "4 A #{payload}", '5 A {"items":[]}')
+      socket.expects(:close)
+      Provider::TradeRepublicWebsocket.stubs(:new).returns(socket)
+
+      result = TradeRepublicItem::Importer.new(@item, provider: client).import
+
+      assert_equal [ "cached-event", "latest" ], portfolio.reload.raw_timeline_payload.pluck("id")
+      assert_equal "latest", @item.reload.newest_event_id
+      if page == "empty terminal"
+        assert_equal({ "newest_event_id" => "latest" }, @item.timeline_cursors.fetch("timelineTransactions"))
+        assert_equal 0, result[:timeline_backfill_count]
+      else
+        assert_equal states, @item.timeline_cursors
+        assert_equal 1, result[:timeline_backfill_count]
+      end
+    end
+  end
+
   test "import creates trade_republic_account with exact decimal balances" do
     provider = mock("trade_republic_provider")
     provider.expects(:sync).returns(client_result(
@@ -15,7 +58,8 @@ class TradeRepublicItemImporterTest < ActiveSupport::TestCase
       "account" => { "brokerage_account_id" => "DE9999", "currency" => "EUR" },
       "cash" => { "amount" => "250.55", "currency" => "EUR" },
       "positions" => [
-        { "isin" => "US0378331005", "name" => "Apple Inc.", "quantity" => "13.439945", "price" => "183.94", "average_cost" => "150.10" }
+        { "isin" => "US0378331005", "name" => "Apple Inc.", "quantity" => "13.439945", "price" => "183.94", "average_cost" => "150.10",
+          "price_currency" => "EUR", "price_source" => "ticker", "price_observed_at" => 1.hour.ago.iso8601 }
       ],
       "events" => [],
       "newest_event_id" => "evt_2",
@@ -48,7 +92,7 @@ class TradeRepublicItemImporterTest < ActiveSupport::TestCase
       "positions" => [
         { "isin" => "US0378331005", "name" => "Apple Inc.", "category" => "brokerage", "quantity" => "2", "price" => "100" },
         { "isin" => "XF000BTC0017", "name" => "Bitcoin", "category" => "crypto_wallet", "quantity" => "0.001", "price" => "70000" }
-      ],
+      ].map { |row| row.merge("price_currency" => "EUR", "price_source" => "ticker", "price_observed_at" => 1.hour.ago.iso8601) },
       "events" => [],
       "warnings" => []
     ))
@@ -505,6 +549,31 @@ class TradeRepublicItemImporterTest < ActiveSupport::TestCase
     assert_equal BigDecimal("1234.56"), portfolio.reload.current_balance
     assert_equal false, portfolio.holdings_snapshot_complete?
     assert_equal "617.28", portfolio.raw_positions_payload.first["price"]
+  end
+
+  [ [ nil, "EUR" ], [ "15", nil ], [ "15", "CHF" ] ].each do |price, currency|
+    test "first import with quote #{[ price, currency ].inspect} leaves Portfolio and Crypto totals unavailable" do
+      observed = 1.hour.ago.iso8601
+      rows = [
+        { "isin" => "TEST-STOCK", "quantity" => "2", "price" => "10", "price_currency" => "EUR" },
+        { "isin" => "XF000SOL0009", "quantity" => "1", "price" => price, "price_currency" => currency }
+      ].map { |row| row.merge("price_source" => "ticker", "price_observed_at" => observed) }
+      provider = mock("Trade Republic")
+      provider.expects(:sync).returns(client_result(
+        "status" => "ok", "account" => { "brokerage_account_id" => "DE-UNPRICED", "currency" => "EUR" },
+        "cash" => { "amount" => "18", "currency" => "EUR" }, "positions" => rows,
+        "positions_membership_complete" => true, "positions_observed_at" => observed, "events" => []
+      ))
+
+      assert TradeRepublicItem::Importer.new(@item, provider: provider).import[:success]
+
+      portfolio = @item.trade_republic_accounts.find_by!(kind: "portfolio")
+      assert_nil portfolio.current_balance
+      assert_nil @item.trade_republic_accounts.find_by!(kind: "crypto").current_balance
+      assert_equal BigDecimal("18"), @item.trade_republic_accounts.find_by!(kind: "cash").current_balance
+      assert_predicate portfolio, :holdings_snapshot_complete?
+      assert_equal rows.pluck("isin"), portfolio.raw_positions_payload.pluck("isin")
+    end
   end
 
   test "non-finite position prices preserve the last known portfolio balance" do

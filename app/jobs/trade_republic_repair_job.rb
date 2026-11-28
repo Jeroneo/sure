@@ -3,10 +3,10 @@ class TradeRepublicRepairJob < ApplicationJob
 
   def perform(trade_republic_item)
     trade_republic_item.trade_republic_accounts.includes(account_provider: :account).each do |provider_account|
-      next unless provider_account.usable_account.present?
+      next unless provider_account.positions_valued?
 
       begin
-        TradeRepublicAccount::Processor.new(provider_account).process
+        provider_account.usable_account.sync_later
       rescue => e
         DebugLogEntry.capture(
           category: "sync",

@@ -383,6 +383,63 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
     )
   end
 
+  test "an interrupted backfill and a new head gap on retry both remain reachable" do
+    stub_sync_session
+    @client.stubs(:sleep_for)
+    topic = "timelineTransactions"
+    requests = []
+    interrupted = false
+    @client.define_singleton_method(:subscribe) do |_websocket, payload|
+      next { "items" => [], "cursors" => {} } unless payload[:type] == topic
+
+      after = payload[:after]
+      requests << after
+      id, date, cursor = case after
+      when nil
+        interrupted ? [ "new-head", "2026-08-05", "after-new-head" ] : [ "known-head", "2026-08-03" ]
+      when "older-after"
+        unless interrupted
+          interrupted = true
+          raise Provider::TradeRepublicClient::Timeout, "timeout"
+        end
+        [ "older-unread", "2026-08-01" ]
+      when "after-new-head"
+        [ "gap-unread", "2026-08-04", "before-known-head" ]
+      when "before-known-head"
+        [ "known-head", "2026-08-03", "do-not-cross-gap-boundary" ]
+      else
+        raise "Unexpected continuation: #{after.inspect}"
+      end
+      { "items" => [ { "id" => id, "timestamp" => date } ], "cursors" => { "after" => cursor }.compact }
+    end
+    cursors = { topic => { "newest_event_id" => "known-head", "backfill_cursor" => "older-after" } }
+    retry_result = @client.sync(session_txt: "session", timeline_max_pages: 1, timeline_cursors: cursors)
+    assert_equal [ nil, "older-after", nil ], requests
+    assert_includes retry_result["events"].pluck("id"), "new-head"
+    assert_equal "new-head", retry_result["timeline_cursors"][topic]["newest_event_id"]
+    assert_equal 1, Provider::TradeRepublicClient.pending_timeline_backfills(retry_result["timeline_cursors"])
+
+    recovered = []
+    requests.clear
+    cursors = retry_result["timeline_cursors"]
+    3.times do
+      result = @client.sync(session_txt: "session", timeline_max_pages: 1, timeline_cursors: cursors)
+      recovered.concat(result["events"].pluck("id"))
+      cursors = result["timeline_cursors"]
+    end
+    assert_equal %w[after-new-head before-known-head older-after], requests.compact
+    assert_equal %w[gap-unread older-unread], recovered.grep(/unread/).sort
+    assert_equal({ "newest_event_id" => "new-head" }, cursors[topic])
+
+    # The raw-history cap cancels the older lane, not the newer gap.
+    capped_cursors = Provider::TradeRepublicClient.stop_timeline_history_backfills(retry_result["timeline_cursors"], topics: [ topic ])
+    assert_equal 1, Provider::TradeRepublicClient.pending_timeline_backfills(capped_cursors)
+    requests.clear
+    result = @client.sync(session_txt: "session", timeline_max_pages: 1, timeline_cursors: capped_cursors)
+    assert_equal [ nil, "after-new-head" ], requests
+    assert_includes result["events"].pluck("id"), "gap-unread"
+  end
+
   test "still runs the other topic's backfill when the sync is retried after an interruption" do
     stub_sync_session
     @client.stubs(:sleep_for)
@@ -606,7 +663,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
     assert_equal({ "newest_event_id" => "tx-known" }, timeline.cursors["timelineTransactions"])
   end
 
-  test "stores integer cursors but not structured ones" do
+  test "stores integer cursors and rejects structured continuations" do
     stub_timeline_pages(nil => [ "tx-1", "2026-08-02", 7 ], 7 => [ "tx-0", "2026-08-01", 8 ])
 
     timeline = @client.send(:collect_all_timeline, Object.new, known_newest_event_id: nil, max_pages: 1)
@@ -615,10 +672,10 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
 
     stub_timeline_pages(nil => [ "tx-1", "2026-08-02", { "offset" => 1 } ])
 
-    timeline = @client.send(:collect_all_timeline, Object.new, known_newest_event_id: nil, max_pages: 1)
-
-    assert_includes timeline.warnings, "timeline pagination cursor for timelineTransactions cannot be stored; older history is not imported"
-    assert_equal({ "newest_event_id" => "tx-1" }, timeline.cursors["timelineTransactions"])
+    error = assert_raises(Provider::TradeRepublicClient::MalformedResponse) do
+      @client.send(:collect_all_timeline, Object.new, known_newest_event_id: nil, max_pages: 1)
+    end
+    assert_match(/invalid continuation/, error.message)
   end
 
   test "sync resumes the stored history backfill" do
@@ -834,7 +891,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
     @client.define_singleton_method(:subscribe) do |_websocket, payload|
       raise Provider::TradeRepublicClient::ProviderUnavailable if payload[:id].end_with?(".LSX")
 
-      { "last" => { "price" => "250.00" } }
+      { "last" => { "price" => "250.00", "currency" => "EUR", "timestamp" => "2026-11-27T12:00:00Z" } }
     end
 
     positions, warnings = @client.send(:normalize_positions, Object.new, {
@@ -890,7 +947,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
     assert_equal [ "price unavailable for LU3176111881; position kept without valuation" ], warnings
   end
 
-  test "falls back to average buy-in when private markets has no ticker" do
+  test "keeps private markets average buy-in only as cost basis" do
     @client.define_singleton_method(:subscribe) do |_websocket, *_args, **_kwargs|
       raise Provider::TradeRepublicClient::ProviderUnavailable
     end
@@ -908,14 +965,15 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
       ]
     }, sec_acc_no: "0717713602")
 
-    assert_empty warnings
-    assert_equal "100.0", positions.first["price"]
+    assert_match(/price unavailable/, warnings.first)
+    assert_nil positions.first["price"]
+    assert_equal "100.0", positions.first["average_cost"]
     assert_equal "private_markets", positions.first["category"]
   end
 
   test "converts bond ticker prices from percent of par to a per-unit price" do
     @client.define_singleton_method(:subscribe) do |_websocket, *_args, **_kwargs|
-      { "last" => { "price" => "84.04" } }
+      { "last" => { "price" => "84.04", "currency" => "EUR", "timestamp" => "2026-11-27T12:00:00Z" } }
     end
 
     positions, warnings = @client.send(:normalize_positions, Object.new, {
@@ -975,12 +1033,12 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
     end
   end
 
-  test "does not convert private markets fallback prices for bonds" do
+  test "does not use a private markets quote for a bond" do
     @client.define_singleton_method(:subscribe) do |_websocket, *_args, **_kwargs|
       raise Provider::TradeRepublicClient::ProviderUnavailable
     end
     @client.define_singleton_method(:private_markets_unit_prices) do |_websocket, _sec_acc_no|
-      { "IT0005377152" => "0.8404" }
+      { "IT0005377152" => { "price" => "0.8404", "price_source" => "market_value" } }
     end
 
     positions, warnings = @client.send(:normalize_positions, Object.new, {
@@ -994,8 +1052,9 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
       ]
     }, sec_acc_no: "0717713602")
 
-    assert_empty warnings
-    assert_equal "0.8404", positions.find { |p| p["isin"] == "IT0005377152" }["price"]
+    assert_equal 2, warnings.size
+    assert_nil positions.find { |p| p["isin"] == "IT0005377152" }["price"]
+    assert_nil positions.find { |p| p["isin"] == "LU3176111881" }["price"]
   end
 
   test "prefers homeInstrumentExchange ticker before the hardcoded exchange list" do
@@ -1008,7 +1067,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
         { "exchangeId" => "XETR" }
       when "ticker"
         if payload[:id] == "DE000BASF111.XETR"
-          { "last" => { "price" => "45.12" } }
+          { "last" => { "price" => "45.12", "currency" => "EUR", "timestamp" => "2026-11-27T12:00:00Z" } }
         else
           raise Provider::TradeRepublicClient::ProviderUnavailable
         end
@@ -1091,8 +1150,9 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
       ]
     }, sec_acc_no: "0717713602")
 
-    assert_empty warnings
-    assert_equal "100.0", positions.first["price"]
+    assert_match(/price unavailable/, warnings.first)
+    assert_nil positions.first["price"]
+    assert_equal "100.0", positions.first["average_cost"]
   end
 
   test "maps Google Pay inbound payments to deposits" do
@@ -1220,7 +1280,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
           ]
         }
       when "ticker"
-        { "last" => { "price" => "45.12" } }
+        { "last" => { "price" => "45.12", "currency" => "EUR", "timestamp" => "2026-11-27T12:00:00Z" } }
       else
         {}
       end
@@ -1252,7 +1312,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
           ]
         }
       when "ticker"
-        { "last" => { "price" => "12.00" } }
+        { "last" => { "price" => "12.00", "currency" => "EUR", "timestamp" => "2026-11-27T12:00:00Z" } }
       else
         {}
       end
@@ -1278,7 +1338,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
         raise Provider::TradeRepublicClient::ProviderUnavailable, "instrument unavailable"
       end
 
-      { "last" => { "price" => "99.50" } }
+      { "last" => { "price" => "99.50", "currency" => "EUR", "timestamp" => "2026-11-27T12:00:00Z" } }
     end
 
     positions, warnings = @client.send(:normalize_positions, Object.new, {
@@ -2514,7 +2574,7 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
           ]
         }
       when "ticker"
-        { "last" => { "price" => "84.04" } }
+        { "last" => { "price" => "84.04", "currency" => "EUR", "timestamp" => "2026-11-27T12:00:00Z" } }
       else
         {}
       end
@@ -2812,13 +2872,24 @@ class TradeRepublicClientTest < ActiveSupport::TestCase
     end
   end
 
-  test "a rejected account request without an error object is an expired session" do
+  test "an unauthorized account request is an expired session even without an error object" do
+    session = mock
+    session.expects(:get).with("/api/v2/auth/account").returns(rejection("401", ""))
+    @client.define_singleton_method(:new_session) { |**| session }
+    Provider::TradeRepublicWebsocket.expects(:new).never
+
+    assert_equal "session_expired", @client.sync(session_txt: '{"tr_session":"s"}').data["status"]
+  end
+
+  test "a forbidden account request without an error object is provider unavailable" do
+    Provider::TradeRepublicWebsocket.expects(:new).never
     [ "null", "[]" ].each do |body|
       session = mock
       session.expects(:get).with("/api/v2/auth/account").returns(rejection("403", body))
       @client.define_singleton_method(:new_session) { |**| session }
-
-      assert_equal "session_expired", @client.sync(session_txt: '{"tr_session":"s"}').data["status"]
+      assert_raises(Provider::TradeRepublicClient::ProviderUnavailable) do
+        @client.sync(session_txt: '{"tr_session":"s"}')
+      end
     end
   end
 

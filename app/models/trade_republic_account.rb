@@ -1,3 +1,5 @@
+require "digest"
+
 class TradeRepublicAccount < ApplicationRecord
   include CurrencyNormalizable, Encryptable
   include TradeRepublicAccount::DataHelpers
@@ -5,6 +7,7 @@ class TradeRepublicAccount < ApplicationRecord
   if encryption_ready?
     encrypts :raw_positions_payload
     encrypts :raw_timeline_payload
+    encrypts :position_snapshot
   end
 
   belongs_to :trade_republic_item
@@ -67,6 +70,52 @@ class TradeRepublicAccount < ApplicationRecord
   # their trades.
   def holds_securities?
     portfolio? || crypto?
+  end
+
+  # A dedicated investment/crypto wallet has no cash: Trade Republic settles
+  # its trades in the separately linked Cash wallet. Mixed-provider accounts
+  # retain the normal balance model because another provider may supply cash.
+  def positions_valued?
+    acct = usable_account
+    holds_securities? && acct&.balance_type == :investment &&
+      acct.plaid_account_id.nil? && acct.simplefin_account_id.nil? &&
+      acct.account_providers.where.not(provider_type: self.class.polymorphic_name, provider_id: id).none?
+  end
+
+  # Match the local publisher's baseline gate: a complete observation (or
+  # complete legacy cache), or previously published provider holdings.
+  def local_valuation_retryable?
+    return false unless positions_valued?
+
+    portfolio = crypto? ? sibling("portfolio") : self
+    return false unless portfolio
+
+    crypto = crypto? ? self : sibling("crypto")
+    wallets = [ portfolio, crypto ].compact.select { |provider| provider.usable_account.present? }
+    return false unless wallets.all?(&:positions_valued?)
+
+    state = portfolio.position_snapshot.to_h
+    return true if state["complete_observed_at"].present?
+    return true if state["version"].nil? && portfolio.holdings_snapshot_complete? && portfolio.last_positions_sync.present?
+
+    wallets.any? do |provider|
+      fallback = provider.position_snapshot.to_h["fallback_positions"]
+      next fallback.present? unless fallback.nil?
+
+      holdings = provider.usable_account.holdings.where(account_provider_id: provider.account_provider.id, date: ..Date.current)
+      holdings.where(date: holdings.maximum(:date)).where.not(qty: 0).exists?
+    end
+  end
+
+  # A mixed Portfolio cannot have its crypto positions removed by the local
+  # publisher. Do not create a second linked wallet for those positions.
+  def crypto_split_blocked?(portfolio = sibling("portfolio"))
+    crypto? && portfolio&.current_account.present? && !portfolio.positions_valued?
+  end
+
+  def position_payload_digest
+    source = crypto? ? sibling("portfolio") : self
+    Digest::SHA256.hexdigest([ positions, source&.last_positions_sync&.iso8601(6), positions_snapshot_complete?, crypto_split? ].to_json)
   end
 
   # Crypto moves to its own account once the user linked the Crypto account.

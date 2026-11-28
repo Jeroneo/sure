@@ -57,14 +57,19 @@ class TradeRepublicItemsController < ApplicationController
   # in-flight login state (encrypted) on the item. The user then confirms via
   # push notification or authenticator code; no web request blocks on that.
   def initiate_login
-    provider = @trade_republic_item.trade_republic_provider
+    credentials = params[:trade_republic_item]
+    pin = credentials.permit(:pin)[:pin] if credentials.is_a?(ActionController::Parameters)
+    generation = @trade_republic_item.capture_auth_generation
+    provider = @trade_republic_item.trade_republic_provider(pin: pin)
     unless provider
       redirect_to settings_providers_path, alert: t(".not_configured"), status: :see_other
       return
     end
 
-    if @trade_republic_item.pin.blank?
-      @trade_republic_item.update!(pending_login_state: nil, status: :requires_update) if @trade_republic_item.pending_login_state.present?
+    if pin.blank?
+      if @trade_republic_item.pending_login_state.present? && @trade_republic_item.login_stage.in?([ nil, "expired" ])
+        update_if_auth_current!(generation, pending_login_state: nil)
+      end
       return render_login_panel(alert: t(".pin_required")) if turbo_panel_request?
 
       respond_to do |format|
@@ -74,12 +79,8 @@ class TradeRepublicItemsController < ApplicationController
       return
     end
 
-    invalidate_authentication!
-    result = @trade_republic_item.trade_republic_provider.initiate_login
-    @trade_republic_item.update!(
-      pending_login_state: result["pending_login_b64"],
-      status: :requires_update
-    )
+    result = provider.initiate_login
+    save_pending_challenge!(@trade_republic_item, generation, result["pending_login_b64"])
 
     respond_to do |format|
       format.html { redirect_to settings_providers_path(anchor: "trade-republic"), notice: t(".verification_required", method: result["method"]) }
@@ -94,69 +95,57 @@ class TradeRepublicItemsController < ApplicationController
   # authenticator accounts submit their code here. Success replaces the stored
   # session blob and clears the pending login state.
   def complete_login
+    continuation = capture_login_continuation(:code)
+    return render_superseded_web_login unless continuation
+
     provider = @trade_republic_item.trade_republic_provider
-    unless provider && @trade_republic_item.pending_login_state.present?
+    pending = @trade_republic_item.pending_login_state
+    unless provider && pending.present?
       redirect_to settings_providers_path(anchor: "trade-republic"), alert: t(".no_pending_login"), status: :see_other
       return
     end
 
-    result = provider.complete_login(
-      pending_login_b64: @trade_republic_item.pending_login_state,
-      code: trade_republic_login_params[:code]
-    )
-
+    result = provider.complete_login(pending_login_b64: pending, code: trade_republic_login_params[:code])
     if result.data["status"] == "pending"
-      @trade_republic_item.update!(pending_login_state: result.data.fetch("pending_login_b64")) if result.data["pending_login_b64"].present?
+      return render_superseded_web_login unless save_login_progress!(continuation, result.data["pending_login_b64"])
+
       if turbo_panel_request?
         render_login_panel(notice: t(".approval_pending"))
       else
         redirect_to settings_providers_path(anchor: "trade-republic"), notice: t(".approval_pending")
       end
-    elsif duplicate_connection?(result)
-      discard_duplicate_connection!
-      if turbo_panel_request?
-        render_login_panel(alert: t("trade_republic_items.duplicate_connection"), whole_panel: true)
-      else
-        redirect_to settings_providers_path(anchor: "trade-republic"), alert: t("trade_republic_items.duplicate_connection"), status: :see_other
-      end
     else
-      begin
-        ActiveRecord::Base.transaction do
-          @trade_republic_item.update!(
-            session_blob: result.data.fetch("session_txt"),
-            pending_login_state: nil,
-            status: :good,
-            brokerage_account_id: account_id_from(result)
-          )
-        end
-      rescue ActiveRecord::RecordNotUnique
-        discard_duplicate_connection!
-        if turbo_panel_request?
-          render_login_panel(alert: t("trade_republic_items.duplicate_connection"), whole_panel: true)
-        else
-          redirect_to settings_providers_path(anchor: "trade-republic"), alert: t("trade_republic_items.duplicate_connection"), status: :see_other
-        end
-        return
-      end
-      @trade_republic_item.sync_later unless @trade_republic_item.syncing?
-      if turbo_panel_request?
-        render_login_panel(success: true)
+      case accept_login_result!(continuation, result)
+      when :superseded then render_superseded_web_login
+      when :duplicate then render_web_login_error(t("trade_republic_items.duplicate_connection"), whole_panel: true)
       else
-        redirect_to settings_providers_path(anchor: "trade-republic"), notice: t(".success")
+        if turbo_panel_request?
+          render_login_panel(success: true)
+        else
+          redirect_to settings_providers_path(anchor: "trade-republic"), notice: t(".success")
+        end
       end
     end
-  rescue Provider::TradeRepublicClient::InvalidChallenge => e
-    redirect_to settings_providers_path(anchor: "trade-republic"), alert: e.message, status: :see_other
   rescue Provider::TradeRepublicClient::LoginExpired, Provider::TradeRepublicClient::AuthenticationRequired
-    @trade_republic_item.update!(pending_login_state: nil)
+    return render_superseded_web_login unless update_login_continuation!(continuation, pending_login_state: nil)
+
     redirect_to settings_providers_path(anchor: "trade-republic"), alert: t(".login_expired"), status: :see_other
+  rescue TradeRepublicItem::AccountIdentityMismatch => e
+    return render_superseded_web_login unless with_login_continuation(continuation) { }
+
+    render_web_login_error(e.message)
   rescue Provider::TradeRepublicClient::Error => e
+    return render_superseded_web_login unless with_login_continuation(continuation) { }
+
     redirect_to settings_providers_path(anchor: "trade-republic"), alert: e.message, status: :see_other
   end
 
   # Push approvals are asynchronous. The browser polls this endpoint while
   # the user approves the login in the Trade Republic app (maximum two minutes).
   def poll_login
+    continuation = capture_login_continuation(:approval)
+    return render_superseded_push_login(continuation) unless continuation
+
     provider = @trade_republic_item.trade_republic_provider
     pending = @trade_republic_item.pending_login_state
     unless provider && pending.present?
@@ -165,109 +154,118 @@ class TradeRepublicItemsController < ApplicationController
 
     result = provider.complete_login(pending_login_b64: pending)
     if result.data["status"] == "pending"
-      update_if_pending_login_current!(pending, pending_login_state: result.data.fetch("pending_login_b64")) if result.data["pending_login_b64"].present?
-      login_poll_response(:no_content) { render_login_panel }
-    elsif duplicate_connection?(result)
-      return render_superseded_push_login unless update_if_pending_login_current!(pending, pending_login_state: nil, status: :requires_update)
+      return render_superseded_push_login(continuation) unless save_login_progress!(continuation, result.data["pending_login_b64"])
 
-      discard_duplicate_connection!
-      render_login_panel(alert: t("trade_republic_items.duplicate_connection"), whole_panel: true)
+      login_poll_response(:no_content) { render_login_panel }
     else
-      begin
-        unless update_if_pending_login_current!(pending, session_blob: result.data.fetch("session_txt"), pending_login_state: nil, status: :good, brokerage_account_id: account_id_from(result))
-          return render_superseded_push_login
-        end
-      rescue ActiveRecord::RecordNotUnique
-        discard_duplicate_connection!
-        return render_login_panel(alert: t("trade_republic_items.duplicate_connection"), whole_panel: true)
+      case accept_login_result!(continuation, result)
+      when :superseded then render_superseded_push_login(continuation)
+      when :duplicate then render_login_panel(alert: t("trade_republic_items.duplicate_connection"), whole_panel: true)
+      else
+        render_login_panel(success: true)
       end
-      @trade_republic_item.sync_later unless @trade_republic_item.syncing?
-      render_login_panel(success: true)
     end
   rescue Provider::TradeRepublicClient::LoginExpired, Provider::TradeRepublicClient::AuthenticationRequired
-    return render_superseded_push_login unless update_if_pending_login_current!(pending, pending_login_state: nil)
+    return render_superseded_push_login(continuation) unless update_login_continuation!(continuation, pending_login_state: nil)
 
     render_login_panel(alert: t(".login_expired"))
+  rescue TradeRepublicItem::AccountIdentityMismatch => e
+    return render_superseded_push_login(continuation) unless with_login_continuation(continuation) { }
+
+    flash[:alert] = e.message
+    login_poll_response(:unprocessable_entity) { render_login_panel(alert: e.message) }
   rescue Provider::TradeRepublicClient::RateLimited => e
+    return render_superseded_push_login(continuation) unless with_login_continuation(continuation) { }
+
     capture_login_poll_error(e, login: "push", retryable: true)
     login_poll_response(:too_many_requests) { render_login_panel(alert: e.message) }
   rescue Provider::TradeRepublicClient::Timeout,
          Provider::TradeRepublicClient::TransientProviderError => e
+    return render_superseded_push_login(continuation) unless with_login_continuation(continuation) { }
+
     capture_login_poll_error(e, login: "push", retryable: true)
     login_poll_response(:service_unavailable) { render_login_panel(alert: e.message) }
   rescue Provider::TradeRepublicClient::Error => e
-    capture_login_poll_error(e, login: "push", retryable: false)
-    return render_superseded_push_login unless update_if_pending_login_current!(pending, pending_login_state: nil)
+    return render_superseded_push_login(continuation) unless update_login_continuation!(continuation, pending_login_state: nil)
 
+    capture_login_poll_error(e, login: "push", retryable: false)
     render_login_panel(alert: e.message)
   end
 
   def initiate_qr_login
+    generation = @trade_republic_item.capture_auth_generation
     provider = @trade_republic_item.trade_republic_provider
     raise Provider::TradeRepublicClient::ConfigurationError, t(".not_configured") unless provider
 
-    invalidate_authentication!
     result = provider.initiate_qr_login
-    @trade_republic_item.update!(pending_login_state: result.data.fetch("pending_login_b64"), status: :requires_update)
+    save_pending_challenge!(@trade_republic_item, generation, result.data.fetch("pending_login_b64"))
     response_data = result.data.except("pending_login_b64")
+    response_data["challenge_ref"] = @trade_republic_item.qr_challenge_ref
     response_data["qr_code_svg"] = view_context.generate_mfa_qr_code(result.data["qr_code_payload"]) if result.data["qr_code_payload"].present?
     render json: response_data, status: :accepted
+  rescue TradeRepublicItem::SupersededAuthentication
+    render_superseded_qr_login
   rescue Provider::TradeRepublicClient::Error => e
     render json: { error: e.message }, status: :unprocessable_entity
   end
 
   def poll_qr_login
+    continuation = capture_login_continuation(:qr)
+    return render_superseded_qr_login unless continuation
+
     provider = @trade_republic_item.trade_republic_provider
     pending = @trade_republic_item.pending_login_state
     raise Provider::TradeRepublicClient::InvalidChallenge, t(".no_pending_login") if provider.blank? || pending.blank?
 
     result = provider.poll_qr_login(pending_login_b64: pending)
     if result.data["status"] == "pending"
-      unless update_if_pending_login_current!(pending, pending_login_state: result.data.fetch("pending_login_b64"))
-        return render_superseded_qr_login
-      end
+      return render_superseded_qr_login unless save_login_progress!(continuation, result.data.fetch("pending_login_b64"))
 
       response_data = result.data.except("pending_login_b64")
       response_data["qr_code_svg"] = view_context.generate_mfa_qr_code(result.data["qr_code_payload"]) if result.data["qr_code_payload"].present?
       render json: response_data
-    elsif duplicate_connection?(result)
-      return render_superseded_qr_login unless update_if_pending_login_current!(pending, pending_login_state: nil, status: :requires_update)
-
-      discard_duplicate_connection!
-      # The QR controller reloads the providers page for any non-pending
-      # status, where this alert is shown.
-      flash[:alert] = t("trade_republic_items.duplicate_connection")
-      render json: { status: "duplicate_connection" }
-    else
-      begin
-        unless update_if_pending_login_current!(pending, session_blob: result.data.fetch("session_txt"), pending_login_state: nil, status: :good, brokerage_account_id: account_id_from(result))
-          return render_superseded_qr_login
-        end
-      rescue ActiveRecord::RecordNotUnique
-        discard_duplicate_connection!
+    elsif result.data["status"] == "ok"
+      case accept_login_result!(continuation, result)
+      when :superseded then render_superseded_qr_login
+      when :duplicate
         flash[:alert] = t("trade_republic_items.duplicate_connection")
-        return render json: { status: "duplicate_connection" }
+        render json: { status: "duplicate_connection", error: flash[:alert] }
+      when :accepted
+        flash[:notice] = t(".success")
+        render json: result.data.except("session_txt", "pending_login_b64")
       end
+    else
+      return render_superseded_qr_login unless with_login_continuation(continuation) { }
 
-      @trade_republic_item.sync_later unless @trade_republic_item.syncing?
-      flash[:notice] = t(".success")
-      render json: result.data.except("session_txt")
+      raise Provider::TradeRepublicClient::MalformedResponse, "Invalid Trade Republic QR login status"
     end
   rescue Provider::TradeRepublicClient::LoginExpired, Provider::TradeRepublicClient::AuthenticationRequired => e
-    return render_superseded_qr_login unless update_if_pending_login_current!(pending, pending_login_state: nil)
+    return render_superseded_qr_login unless update_login_continuation!(continuation, pending_login_state: nil)
 
     render json: { error: e.message }, status: :unprocessable_entity
+  rescue TradeRepublicItem::AccountIdentityMismatch => e
+    return render_superseded_qr_login unless with_login_continuation(continuation) { }
+
+    render json: { error: e.message, retryable: false }, status: :unprocessable_entity
   rescue Provider::TradeRepublicClient::RateLimited => e
-    render_qr_login_error(e, pending: pending, status: :too_many_requests, retryable: true)
+    render_qr_login_error(e, continuation: continuation, status: :too_many_requests, retryable: true)
   rescue Provider::TradeRepublicClient::Timeout,
          Provider::TradeRepublicClient::TransientProviderError => e
-    render_qr_login_error(e, pending: pending, status: :service_unavailable, retryable: true)
+    render_qr_login_error(e, continuation: continuation, status: :service_unavailable, retryable: true)
   rescue Provider::TradeRepublicClient::Error => e
-    render_qr_login_error(e, pending: pending)
+    render_qr_login_error(e, continuation: continuation)
   end
 
   def cancel_qr_login
-    @trade_republic_item.update!(pending_login_state: nil, status: :requires_update)
+    # Check the caller's challenge and clear it under one lock. Poll rotations
+    # of that challenge can land before the lock, but cannot write after cancel.
+    cancelled = @trade_republic_item.with_lock do
+      next false if @trade_republic_item.scheduled_for_deletion? || !matches_login_challenge_ref?(:qr, params[:challenge_ref])
+
+      @trade_republic_item.update!(pending_login_state: nil)
+    end
+    return render_superseded_qr_login unless cancelled
+
     respond_to do |format|
       format.turbo_stream { render turbo_stream: replace_card_stream }
       format.json { render json: { status: "cancelled" } }
@@ -286,8 +284,12 @@ class TradeRepublicItemsController < ApplicationController
       return
     end
 
-    if @trade_republic_item.update(attrs)
-      initiate_login_for(@trade_republic_item, pin: login_pin) if reauthentication_required
+    updated = if reauthentication_required
+      initiate_login_for(@trade_republic_item, pin: login_pin, attrs: attrs.except("pin"))
+    else
+      @trade_republic_item.update(attrs.except("pin"))
+    end
+    if updated
 
       if turbo_panel_request?
         if @error_message.present?
@@ -321,13 +323,21 @@ class TradeRepublicItemsController < ApplicationController
   end
 
   def sync
-    # A connection that needs a new login can only fail to sync.
+    unless @trade_republic_item.ready_for_sync?
+      message = t("trade_republic_items.sync.errors.reauthentication_required")
+      return render_login_panel(alert: message) if provider_panel_form? && turbo_panel_request?
+
+      return respond_to do |format|
+        format.html { redirect_back_or_to accounts_path, alert: message, status: :see_other }
+        format.json { render json: { error: message }, status: :unprocessable_entity }
+      end
+    end
+
     syncing = @trade_republic_item.syncing?
-    queued = @trade_republic_item.ready_for_sync? && !syncing
-    @trade_republic_item.sync_later if queued
+    @trade_republic_item.sync_later unless syncing
     if provider_panel_form? && turbo_panel_request?
       # Only this card, as the login steps do, so the other cards keep their state.
-      return render_login_panel(notice: (t("settings.providers.sync_provider_in_progress") if queued || syncing))
+      return render_login_panel(notice: t("settings.providers.sync_provider_in_progress"))
     end
 
     respond_to do |format|
@@ -337,8 +347,15 @@ class TradeRepublicItemsController < ApplicationController
   end
 
   def repair
-    TradeRepublicRepairJob.perform_later(@trade_republic_item)
-    redirect_back_or_to accounts_path, notice: t("trade_republic_items.repair.scheduled"), status: :see_other
+    if @trade_republic_item.trade_republic_accounts.any?(&:positions_valued?)
+      if TradeRepublicRepairJob.perform_later(@trade_republic_item)
+        redirect_back_or_to accounts_path, notice: t(".scheduled"), status: :see_other
+      else
+        redirect_back_or_to accounts_path, alert: t(".scheduling_failed"), status: :see_other
+      end
+    else
+      redirect_back_or_to accounts_path, alert: t(".unavailable"), status: :see_other
+    end
   end
 
   def select_accounts
@@ -376,49 +393,25 @@ class TradeRepublicItemsController < ApplicationController
       return
     end
 
-    unless tr_account.linkable_to?(account) &&
-        account.account_providers.none? &&
-        account.plaid_account_id.blank? &&
-        account.simplefin_account_id.blank?
-      redirect_to account_path(account), alert: t(".only_manual_investment")
-      return
-    end
-
-    provider = nil
-
-    tr_account.with_lock do
-      if tr_account.current_account.present?
-        redirect_to account_path(account), alert: t(".already_linked")
-        return
+    account.with_lock do
+      unless tr_account.linkable_to?(account) && account.unlinked? && !account.disabled? && !account.pending_deletion?
+        return redirect_to account_path(account), alert: t(".only_manual_investment")
       end
 
-      provider = tr_account.ensure_account_provider!(account)
+      with_trade_republic_link_lock(tr_account) do |portfolio|
+        if tr_account.current_account.present?
+          return redirect_to account_path(account), alert: t(".already_linked")
+        end
+        if tr_account.crypto_split_blocked?(portfolio)
+          return redirect_to account_path(account), alert: t("trade_republic_items.setup_feedback.crypto_split_blocked"), status: :see_other
+        end
+
+        raise ActiveRecord::RecordNotSaved, "Failed to create AccountProvider link" unless tr_account.ensure_account_provider!(account)
+      end
     end
 
-    raise "Failed to create AccountProvider link" unless provider
-
-    processing_failed = false
-    begin
-      TradeRepublicAccount::Processor.new(tr_account.reload).process
-    rescue => e
-      processing_failed = true
-      DebugLogEntry.capture(
-        category: "sync",
-        level: "error",
-        message: "Failed to process linked Trade Republic account #{tr_account.id}: #{e.class} - #{e.message}",
-        source: "trade_republic",
-        family: Current.family,
-        provider_key: "trade_republic"
-      )
-    end
-
-    linked_item = tr_account.trade_republic_item
-    linked_item.sync_later if linked_item.ready_for_sync? && !linked_item.syncing?
-    if processing_failed
-      redirect_to account_path(account), notice: t(".success"), alert: t(".processing_failed"), status: :see_other
-    else
-      redirect_to account_path(account), notice: t(".success"), status: :see_other
-    end
+    alerts = [ refresh_linked_positions(tr_account.reload), schedule_setup_sync(tr_account.trade_republic_item) ].compact
+    redirect_to account_path(account), notice: t(".success"), alert: alerts.join(" ").presence, status: :see_other
   rescue => e
     DebugLogEntry.capture(
       category: "sync",
@@ -449,6 +442,7 @@ class TradeRepublicItemsController < ApplicationController
       .where(accountable_type: %w[Investment Depository Crypto])
       .left_joins(:account_providers)
       .where(account_providers: { id: nil })
+      .where(plaid_account_id: nil, simplefin_account_id: nil)
       .includes(:accountable)
       .order(:name)
       .to_a
@@ -465,72 +459,109 @@ class TradeRepublicItemsController < ApplicationController
     selected_accounts = Array(params[:account_ids]).reject(&:blank?)
     created_accounts = []
     failed_accounts = 0
-    failed_processing = 0
+    alerts = []
 
-    selected_accounts.each do |tr_account_id|
+    selected_accounts.uniq.each do |tr_account_id|
       tr_account = @trade_republic_item.trade_republic_accounts.find_by(id: tr_account_id)
       next unless tr_account
 
+      account = nil
       begin
-        tr_account.with_lock do
+        with_trade_republic_link_lock(tr_account) do |portfolio|
           next if tr_account.current_account.present?
+          if tr_account.crypto_split_blocked?(portfolio)
+            alerts << t("trade_republic_items.setup_feedback.crypto_split_blocked")
+            next
+          end
 
           account = Account.create_from_trade_republic_account(tr_account)
           provider = tr_account.ensure_account_provider!(account)
           raise ActiveRecord::RecordNotSaved, "Failed to link Trade Republic account" unless provider
-
-          created_accounts << account
         end
       rescue => e
         failed_accounts += 1
-        DebugLogEntry.capture(
-          category: "sync",
-          level: "error",
-          message: "Failed to create Trade Republic account #{tr_account.id}: #{e.class} - #{e.message}",
-          source: "trade_republic",
-          family: Current.family,
-          provider_key: "trade_republic"
-        )
+        capture_setup_sync_error("creating an account", tr_account.id, e)
         next
       end
+      next unless account
 
-      begin
-        TradeRepublicAccount::Processor.new(tr_account.reload).process
-      rescue => e
-        failed_processing += 1
-        DebugLogEntry.capture(
-          category: "sync",
-          level: "error",
-          message: "Failed to process Trade Republic account #{tr_account.id} after setup: #{e.class} - #{e.message}",
-          source: "trade_republic",
-          family: Current.family,
-          provider_key: "trade_republic"
-        )
-      end
+      created_accounts << account
+      alerts << refresh_linked_positions(tr_account.reload)
     end
 
     @trade_republic_item.update!(pending_account_setup: @trade_republic_item.unlinked_accounts_count.positive?)
-    # The accounts are set up from stored data; syncing them needs a login.
-    @trade_republic_item.sync_later if created_accounts.any? && @trade_republic_item.ready_for_sync?
+    alerts << schedule_setup_sync(@trade_republic_item) if created_accounts.any?
+    alerts << t(".partial_failure", count: failed_accounts) if failed_accounts.positive?
+    alert = alerts.compact.uniq.join(" ").presence
 
     if created_accounts.any?
-      options = { notice: t(".success", count: created_accounts.count), status: :see_other }
-      failed_count = failed_accounts + failed_processing
-      options[:alert] = t(".partial_failure", count: failed_count) if failed_count.positive?
-      redirect_to accounts_path, **options
+      redirect_to accounts_path, notice: t(".success", count: created_accounts.count), alert: alert, status: :see_other
     elsif selected_accounts.empty?
       redirect_to setup_accounts_trade_republic_item_path(@trade_republic_item), alert: t(".none_selected"), status: :see_other
     else
-      message = failed_accounts.positive? ? t(".partial_failure", count: failed_accounts) : t(".none_created")
-      redirect_to setup_accounts_trade_republic_item_path(@trade_republic_item), alert: message, status: :see_other
+      redirect_to setup_accounts_trade_republic_item_path(@trade_republic_item), alert: alert || t(".none_created"), status: :see_other
     end
   end
 
   private
 
+    # The importer and position publisher also lock Portfolio before Crypto.
+    def with_trade_republic_link_lock(tr_account)
+      portfolio = tr_account.sibling("portfolio") if tr_account.crypto?
+      if portfolio
+        portfolio.with_lock { tr_account.with_lock { yield portfolio } }
+      else
+        tr_account.with_lock { yield nil }
+      end
+    end
+
+    def refresh_linked_positions(tr_account)
+      return unless tr_account.positions_valued?
+
+      account = tr_account.usable_account
+      publisher = TradeRepublicAccount::BalanceMaterializer.new(account)
+      Account::Syncer.new(account).import_trade_republic_market_data(publisher)
+      publisher.materialize_balances
+      nil
+    rescue => e
+      capture_setup_sync_error("refreshing positions", tr_account.id, e)
+      if !tr_account.trade_republic_item.ready_for_sync? && schedule_local_valuation_retry(tr_account)
+        t("trade_republic_items.setup_feedback.local_retry_queued")
+      else
+        t("trade_republic_items.setup_feedback.valuation_failed")
+      end
+    end
+
+    def schedule_local_valuation_retry(tr_account)
+      return false unless tr_account.reload.local_valuation_retryable?
+
+      tr_account.usable_account.sync_later
+    rescue => e
+      capture_setup_sync_error("scheduling a valuation retry", tr_account.id, e)
+      false
+    end
+
+    def schedule_setup_sync(item)
+      return t("trade_republic_items.sync.errors.reauthentication_required") unless item.ready_for_sync?
+
+      item.sync_later unless item.syncing?
+      nil
+    rescue => e
+      capture_setup_sync_error("scheduling broker sync", item.id, e)
+      t("trade_republic_items.setup_feedback.broker_sync_not_queued")
+    end
+
+    def capture_setup_sync_error(action, id, error)
+      DebugLogEntry.capture(
+        category: "sync", level: "error", source: "trade_republic", family: Current.family, provider_key: "trade_republic",
+        message: "Trade Republic setup failed while #{action} for #{id}: #{error.class}"
+      )
+    end
+
     def initiate_qr_login_for(item)
+      generation = item.capture_auth_generation
       result = item.trade_republic_provider.initiate_qr_login
-      item.update!(pending_login_state: result.data.fetch("pending_login_b64"), status: :requires_update)
+      save_pending_challenge!(item, generation, result.data.fetch("pending_login_b64"))
       @qr_code_svg = view_context.generate_mfa_qr_code(result.data["qr_code_payload"]) if result.data["qr_code_payload"].present?
     rescue Provider::TradeRepublicClient::Error => e
       @error_message = e.message
@@ -554,27 +585,47 @@ class TradeRepublicItemsController < ApplicationController
       (attrs["phone_number"].present? && attrs["phone_number"] != @trade_republic_item.phone_number) || attrs["pin"].present?
     end
 
-    def initiate_login_for(item, pin: nil)
-      item.update!(session_blob: nil, pending_login_state: nil, status: :requires_update)
-      provider = item.trade_republic_provider(pin: pin)
-      return unless provider
+    def initiate_login_for(item, pin: nil, attrs: {})
+      generation = item.capture_auth_generation
+      item.assign_attributes(attrs)
+      begin
+        return false unless item.valid?
+
+        provider = item.trade_republic_provider(pin: pin)
+      ensure
+        item.restore_attributes
+      end
+      return false unless provider
 
       result = provider.initiate_login
-      item.update!(pending_login_state: result["pending_login_b64"], status: :requires_update)
+      save_pending_challenge!(item, generation, result["pending_login_b64"], **attrs)
     rescue Provider::TradeRepublicClient::Error => e
       @error_message = e.message
       DebugLogEntry.capture(
         category: "sync",
         level: "warn",
-        message: "Trade Republic login initiation failed for item #{item.id}: #{e.message}",
+        message: "Trade Republic login initiation failed for item #{item.id}: #{e.class}",
         source: "trade_republic",
         family: item.family,
         provider_key: "trade_republic"
       )
+      true # Render the provider alert instead of validation errors.
     end
 
-    def invalidate_authentication!
-      @trade_republic_item.update!(session_blob: nil, pending_login_state: nil, status: :requires_update)
+    def save_pending_challenge!(item, generation, pending, **attributes)
+      if pending.blank?
+        raise Provider::TradeRepublicClient::MalformedResponse, "Trade Republic did not return a login challenge."
+      end
+      saved = item.with_auth_generation(generation) do
+        # A pending challenge blocks broker sync, but does not retire the
+        # current session. Only a verified same-brokerage login can replace it.
+        item.pending_login_state_will_change!
+        attributes[:status] = :requires_update unless item.session_configured?
+        item.update!(attributes.merge(pending_login_state: pending))
+      end
+      return true if saved
+
+      raise TradeRepublicItem::SupersededAuthentication, "A newer Trade Republic login or sync changed this connection."
     end
 
     def redirect_flash_options(success_message)
@@ -646,12 +697,69 @@ class TradeRepublicItemsController < ApplicationController
           .exists?
     end
 
-    def discard_duplicate_connection!
-      # A failed unique-index write from the losing update! left brokerage_account_id
-      # dirty on the in-memory record with the other item's value; clear it
-      # explicitly or this update! would collide with the same index again.
-      @trade_republic_item.update!(session_blob: nil, pending_login_state: nil, status: :requires_update, brokerage_account_id: nil)
-      @trade_republic_item.destroy_later if @trade_republic_item.trade_republic_accounts.none?
+    def accept_login_result!(continuation, result)
+      outcome = :superseded
+      discarded_generation = nil
+      accepted_generation = nil
+      with_login_continuation(continuation) do
+        item = @trade_republic_item
+        account_id = account_id_from(result)
+        session = result.data["session_txt"].presence
+        unless account_id && session
+          raise Provider::TradeRepublicClient::MalformedResponse, "Trade Republic did not return an authenticated brokerage account."
+        end
+        item.check_brokerage_identity!(account_id)
+
+        begin
+          unless duplicate_connection?(result)
+            # Roll back a unique-index conflict at a savepoint without releasing
+            # the item lock or clearing a challenge from a subsequent login.
+            item.class.transaction(requires_new: true) do
+              item.session_blob_will_change!
+              item.update!(session_blob: session, pending_login_state: nil, status: :good, brokerage_account_id: account_id)
+            end
+            accepted_generation = item.auth_generation
+            outcome = :accepted
+            next
+          end
+        rescue ActiveRecord::RecordNotUnique
+          item.reload
+        end
+
+        if item.session_configured? || item.brokerage_account_id.present? || item.trade_republic_accounts.exists?
+          raise TradeRepublicItem::AccountIdentityMismatch, "This Trade Republic account is already connected to another item."
+        end
+        item.update!(pending_login_state: nil, status: :requires_update, scheduled_for_deletion: true)
+        discarded_generation = item.auth_generation
+        outcome = :duplicate
+      end
+      enqueue_discarded_duplicate!(discarded_generation) if discarded_generation
+      return :superseded if accepted_generation && !schedule_authenticated_sync(accepted_generation)
+
+      outcome
+    end
+
+    def enqueue_discarded_duplicate!(generation)
+      item = @trade_republic_item
+      return unless DestroyJob.perform_later(item) == false
+
+      restore_discarded_duplicate!(item, generation)
+    rescue StandardError
+      restore_discarded_duplicate!(item, generation)
+      raise
+    end
+
+    def restore_discarded_duplicate!(item, generation)
+      item.with_lock do
+        item.update_column(:scheduled_for_deletion, false) if item.auth_generation == generation
+      end
+    end
+
+    def schedule_authenticated_sync(generation)
+      @trade_republic_item.with_auth_generation(generation) do
+        item = @trade_republic_item
+        item.sync_later if item.ready_for_sync? && !item.syncing?
+      end
     end
 
     # Only the add-connection form's own unsaved item should replace its blank
@@ -661,27 +769,24 @@ class TradeRepublicItemsController < ApplicationController
                             new_item: (@trade_republic_item if @trade_republic_item&.new_record?))
     end
 
-    def render_qr_login_error(error, pending: nil, status: :unprocessable_entity, retryable: false)
+    def render_qr_login_error(error, continuation:, status: :unprocessable_entity, retryable: false)
+      progress = error.pending_login_b64 if error.respond_to?(:pending_login_b64)
+      return render_superseded_qr_login(status: status) unless save_login_progress!(continuation, progress)
+
       capture_login_poll_error(error, login: "QR", retryable: retryable)
-
-      if pending.present? && error.respond_to?(:pending_login_b64) && error.pending_login_b64.present?
-        update_if_pending_login_current!(pending, pending_login_state: error.pending_login_b64)
-      end
-
       render json: { error: error.message, retryable: retryable }, status: status
     end
 
     # The background poller lives on the card, so re-rendering the card for it
-    # would reconnect it, restart its timeout and poll again without waiting.
-    # The manual status button submits a Turbo form (no XHR header) and needs
-    # the card back as feedback.
+    # would restart its timeout and poll immediately. The manual Turbo form
+    # needs the card back as feedback.
     def login_poll_response(poller_status)
       request.xhr? ? head(poller_status) : yield
     end
 
     def capture_login_poll_error(error, login:, retryable:)
-      # Malformed-response messages can quote the provider response body.
-      detail = error.is_a?(Provider::TradeRepublicClient::MalformedResponse) ? error.class.name : "#{error.class} - #{error.message}"
+      # Provider messages may contain authentication material.
+      detail = error.class.name
       DebugLogEntry.capture(
         category: "sync",
         level: retryable ? "info" : "warn",
@@ -693,22 +798,68 @@ class TradeRepublicItemsController < ApplicationController
       )
     end
 
-    # Cancellation or a newer QR login can replace the state while a poll is
-    # in flight; only the poll that started from the current state may write.
-    def update_if_pending_login_current!(expected_pending, **attributes)
-      @trade_republic_item.with_lock do
-        current = @trade_republic_item.pending_login_state == expected_pending
-        @trade_republic_item.update!(attributes) if current
-        current
+    def update_if_auth_current!(generation, **attributes)
+      @trade_republic_item.with_auth_generation(generation) { @trade_republic_item.update!(attributes) }
+    end
+
+    def render_web_login_error(message, whole_panel: false)
+      if turbo_panel_request?
+        render_login_panel(alert: message, whole_panel: whole_panel)
+      else
+        redirect_to settings_providers_path(anchor: "trade-republic"), alert: message, status: :see_other
       end
     end
 
-    # A newer login owns the card now; leave its state and poller alone.
-    def render_superseded_push_login
-      login_poll_response(:no_content) { render_login_panel }
+    def render_superseded_web_login
+      if turbo_panel_request?
+        head :conflict
+      else
+        redirect_to settings_providers_path(anchor: "trade-republic"), status: :see_other
+      end
     end
 
-    def render_superseded_qr_login
-      render json: { error: t("trade_republic_items.poll_qr_login.no_pending_login"), retryable: false }, status: :conflict
+    def render_superseded_push_login(continuation)
+      return head :conflict unless continuation
+
+      # Preserve the no-content poll response for already admitted requests.
+      response.headers["X-Trade-Republic-Login-Superseded"] = "true"
+      head :no_content
+    end
+
+    def capture_login_continuation(kind)
+      item = @trade_republic_item
+      generation = item.capture_auth_generation
+      ref = params[:challenge_ref]
+      [ generation, kind, ref ] if !item.scheduled_for_deletion? && matches_login_challenge_ref?(kind, ref)
+    end
+
+    def matches_login_challenge_ref?(kind, supplied)
+      expected = @trade_republic_item.login_challenge_ref(kind)
+      supplied.is_a?(String) && expected && ActiveSupport::SecurityUtils.secure_compare(supplied, expected)
+    end
+
+    def with_login_continuation(continuation)
+      return false unless continuation
+
+      generation, kind, ref = continuation
+      @trade_republic_item.with_auth_generation(generation) do
+        return false unless matches_login_challenge_ref?(kind, ref)
+
+        yield
+      end
+    end
+
+    def update_login_continuation!(continuation, **attributes)
+      with_login_continuation(continuation) { @trade_republic_item.update!(attributes) }
+    end
+
+    def save_login_progress!(continuation, pending)
+      with_login_continuation(continuation) do
+        @trade_republic_item.update!(pending_login_state: pending) if pending.present?
+      end
+    end
+
+    def render_superseded_qr_login(status: :conflict)
+      render json: { error: t("trade_republic_items.poll_qr_login.no_pending_login"), retryable: false }, status: status
     end
 end

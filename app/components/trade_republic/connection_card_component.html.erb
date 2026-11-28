@@ -20,10 +20,12 @@
       </div>
     <% end %>
 
+    <% approval_ref = item.login_challenge_ref(:approval) if item.persisted? && login_stage == "waiting_for_approval" %>
+    <% code_ref = item.login_challenge_ref(:code) if item.persisted? && login_stage == "authenticator_code" %>
     <div class="mt-4 space-y-4"
-         <% if item.persisted? && login_stage == "waiting_for_approval" %>
+         <% if approval_ref %>
            data-controller="trade-republic-login"
-           data-trade-republic-login-url-value="<%= helpers.poll_login_trade_republic_item_path(item) %>"
+           data-trade-republic-login-url-value="<%= helpers.poll_login_trade_republic_item_path(item, challenge_ref: approval_ref) %>"
          <% end %>>
       <div class="flex flex-wrap justify-end gap-2">
         <% if item.pending_login_state.blank? && item.session_configured? %>
@@ -69,13 +71,13 @@
             ) %>
       <% end %>
 
-      <% if login_stage == "authenticator_code" %>
+      <% if code_ref %>
         <%= render DS::Alert.new(
               message: translation("authenticator_code_notice"),
               variant: :info
             ) %>
 
-        <%= helpers.styled_form_with url: helpers.complete_login_trade_republic_item_path(item),
+        <%= helpers.styled_form_with url: helpers.complete_login_trade_republic_item_path(item, challenge_ref: code_ref),
                              method: :post,
                              scope: :trade_republic_login,
                              class: "space-y-3" do |form| %>
@@ -88,7 +90,7 @@
             <%= form.submit(translation("complete_login")) %>
           </div>
         <% end %>
-      <% elsif login_stage == "waiting_for_approval" %>
+      <% elsif approval_ref %>
         <%= render DS::Alert.new(message: translation("push_login_notice"), variant: :info) %>
         <div class="flex flex-wrap justify-end gap-2">
           <%= render DS::Button.new(
@@ -96,7 +98,7 @@
                 variant: :outline,
                 size: :sm,
                 icon: "refresh-cw",
-                href: helpers.poll_login_trade_republic_item_path(item),
+                href: helpers.poll_login_trade_republic_item_path(item, challenge_ref: approval_ref),
                 method: :post
               ) %>
         </div>

@@ -46,10 +46,14 @@ export default class extends Controller {
         body: new URLSearchParams({ authenticity_token: csrfToken || "" }),
       });
 
-      if (response.ok) {
+      if (this.stopped) return;
+      if (response.status === 409 || response.headers?.get("X-Trade-Republic-Login-Superseded") === "true") {
+        this.disconnect();
+      } else if (response.ok) {
         this.retryCount = 0;
         if (response.status !== 204) {
-          Turbo.renderStreamMessage(await response.text());
+          const stream = await response.text();
+          if (!this.stopped) Turbo.renderStreamMessage(stream);
         }
       } else {
         this.retryCount += 1;

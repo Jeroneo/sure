@@ -1,6 +1,9 @@
 class TradeRepublicItem < ApplicationRecord
   include Syncable, Provided, Unlinking, Encryptable, DestroyableLater
 
+  AccountIdentityMismatch = Class.new(Provider::TradeRepublicClient::Error)
+  SupersededAuthentication = Class.new(Provider::TradeRepublicClient::Error)
+
   # The PIN is accepted only for the authentication request. It is never
   # persisted; session restoration uses the encrypted session blob instead.
   attr_accessor :pin
@@ -60,16 +63,71 @@ class TradeRepublicItem < ApplicationRecord
     good? && pending_login_state.blank? && session_configured? && !session_expired?
   end
 
-  def import_latest_data
+  # Use the PostgreSQL row version, not cookie/challenge equality or a wall
+  # clock. In particular, ctid distinguishes writes in the same transaction.
+  # Any item write conservatively invalidates an outstanding provider request.
+  def capture_auth_generation
+    with_lock { auth_generation }
+  end
+
+  def auth_generation
+    self.class.uncached { self.class.where(id: id).pick(Arel.sql("xmin::text"), Arel.sql("ctid::text")) }
+  end
+
+  def with_auth_generation(expected)
+    with_lock do
+      next false if scheduled_for_deletion? || auth_generation != expected
+
+      yield
+      true
+    end
+  end
+
+  # Called under the item lock, before either login or import changes state.
+  # Lock provider rows too: a setup request may be attaching a local account.
+  # A provider row can be the only record of the brokerage identity, even
+  # before linking or receiving positions/timeline data. Empty named rows
+  # still bind; a row with no recognized identity cannot be safely retargeted.
+  def check_brokerage_identity!(account_id)
+    mismatch = brokerage_account_id.present? && brokerage_account_id != account_id
+    trade_republic_accounts.order(Arel.sql("CASE kind WHEN 'portfolio' THEN 0 WHEN 'crypto' THEN 1 ELSE 2 END"), :id).lock.each do |provider_account|
+      allowed_ids = case provider_account.kind
+      when "portfolio" then [ account_id ]
+      when "cash" then [ "cash:#{account_id}", "CASH-#{account_id}" ]
+      when "crypto" then [ "crypto:#{account_id}" ]
+      else []
+      end
+      mismatch ||= !allowed_ids.include?(provider_account.trade_republic_account_id)
+    end
+    if mismatch
+      raise AccountIdentityMismatch, "This connection belongs to a different Trade Republic account. Reconnect the original account or add a new connection."
+    end
+  end
+
+  # Bind the rendered action to its issuing challenge without exposing the
+  # provider's ID or cookies. Mutable poll state is not part of this identity.
+  def login_challenge_ref(kind)
+    identity = Provider::TradeRepublicClient.login_challenge_identity(pending_login_state)
+    return unless identity&.first == kind
+
+    key = Rails.application.key_generator.generate_key("trade-republic-login-challenge-ref")
+    OpenSSL::HMAC.hexdigest("SHA256", key, JSON.generate([ id, *identity ]))
+  end
+
+  def qr_challenge_ref
+    login_challenge_ref(:qr)
+  end
+
+  def import_latest_data(generation: capture_auth_generation)
     provider = trade_republic_provider
     raise Provider::TradeRepublicClient::ConfigurationError, "Trade Republic connection is not configured" unless provider
 
-    TradeRepublicItem::Importer.new(self, provider: provider).import
+    TradeRepublicItem::Importer.new(self, provider: provider).import(generation: generation)
   rescue => e
     DebugLogEntry.capture(
       category: "sync",
       level: "error",
-      message: "TradeRepublicItem #{id} - Failed to import data: #{e.message}",
+      message: "TradeRepublicItem #{id} - Failed to import data: #{e.class}",
       source: "trade_republic",
       family: family,
       provider_key: "trade_republic"
@@ -83,22 +141,42 @@ class TradeRepublicItem < ApplicationRecord
     # Portfolio and Crypto before cash so Saveback trades exist before cash
     # reconciliation removes legacy Saveback withdrawals in the same
     # process_accounts pass, and cash settlements find the trade they link to.
-    # The accounts are processed without a spanning transaction: each pass
-    # derives its entries and reconciliations from the stored snapshots, so
-    # when one account fails, the next successful sync repairs any trade or
-    # settlement counterpart left halfway through a move.
-    linked_trade_republic_accounts
+    # Position-routing participants share one transaction and one outcome.
+    # Cash must not advance if that transaction failed.
+    group_outcomes = {}
+    prerequisite_failed = false
+    linked_accounts = linked_trade_republic_accounts
       .includes(account_provider: :account)
       .order(Arel.sql("CASE kind WHEN 'portfolio' THEN 0 WHEN 'crypto' THEN 1 WHEN 'cash' THEN 2 ELSE 3 END"), :id)
-      .each_with_object([]) do |tr_account, results|
+      .to_a
+    cash = linked_accounts.find { |provider| provider.cash? && provider.usable_account }
+    linked_accounts.each_with_object([]) do |tr_account, results|
       account = tr_account.current_account
       next unless account
       next if account.pending_deletion? || account.disabled?
+      next if tr_account.cash? && prerequisite_failed
 
+      if group_outcomes.key?(tr_account.id)
+        results << group_outcomes.fetch(tr_account.id).merge(trade_republic_account_id: tr_account.id)
+        next
+      end
+
+      group_ids = []
       begin
-        result = TradeRepublicAccount::Processor.new(tr_account).process
+        processor = TradeRepublicAccount::Processor.new(tr_account)
+        group_ids = processor.position_group(include_mixed: true).map(&:id)
+        result = if group_ids.any?
+          processor.process(cash: cash, expected_position_ids: group_ids)
+        else
+          processor.process
+        end
+        Array(result).intersection(group_ids + [ cash&.id ]).each do |id|
+          group_outcomes[id] = { success: true, result: result }
+        end
         results << { trade_republic_account_id: tr_account.id, success: true, result: result }
       rescue => e
+        prerequisite_failed = true unless tr_account.cash?
+        group_ids.each { |id| group_outcomes[id] = { success: false, error: e.message } }
         DebugLogEntry.capture(
           category: "sync",
           level: "error",

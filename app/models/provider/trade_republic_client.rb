@@ -2,6 +2,7 @@ require "base64"
 require "cgi"
 require "json"
 require "bigdecimal"
+require "securerandom"
 require "set"
 require "time"
 
@@ -27,22 +28,25 @@ class Provider::TradeRepublicClient
   # The websocket failed during the history backfill. The sync is retried
   # without the backfill, so one bad backfill page cannot block the rest of
   # the import, and the failure counts towards abandoning the backfill.
-  # The pages read before the failure and the cursor to resume at are kept.
+  # Keep the topic's pages and continuation state together across the retry.
   class TimelineBackfillInterrupted < TransientProviderError
-    attr_reader :topic, :reason, :cursor, :events
+    attr_reader :topic, :reason, :cursor, :events, :state, :warnings
 
-    def initialize(message = nil, topic:, reason:, cursor:, events: [])
+    def initialize(message = nil, topic:, reason:, cursor:, events:, state:, warnings:)
       @topic = topic
       @reason = reason
       @cursor = cursor
       @events = events
+      @state = state
+      @warnings = warnings
       super(message)
     end
   end
 
   ERROR_STATUS = {
+    # A 403 without WAF evidence is a rejection, not proof of session expiry.
+    # Leave it to the ProviderUnavailable fallback.
     401 => AuthenticationRequired,
-    403 => AuthenticationRequired,
     408 => Timeout,
     429 => RateLimited,
     500 => TransientProviderError,
@@ -122,6 +126,8 @@ class Provider::TradeRepublicClient
   #   { topic => { "newest_event_id", "backfill_cursor", "backfill_stop_event_id", "backfill_failures" } }
   # A backfill without a stop event reads the history to the end of the topic;
   # one with a stop event fills a gap of new events down to that event.
+  # An optional "backfill_head_gap" holds the same continuation keys for a
+  # newer gap discovered on retry, independently of the interrupted backfill.
   TIMELINE_BACKFILL_KEYS = %w[backfill_cursor backfill_stop_event_id backfill_failures].freeze
   private_constant :TIMELINE_BACKFILL_KEYS
   MAX_TIMELINE_DETAILS = 200
@@ -184,6 +190,12 @@ class Provider::TradeRepublicClient
     @device_id = device_id
   end
 
+  def check_session_response!(response, allow_unauthenticated: false)
+    return if allow_unauthenticated && response.code.to_i == 401 && !waf_error?(response)
+
+    raise_http_error(response)
+  end
+
   def initiate_login
     require_pin!
     session = new_session
@@ -199,6 +211,7 @@ class Provider::TradeRepublicClient
     countdown_seconds = body.fetch("countdownInSeconds", 120).to_i.clamp(1, 120)
     pending = {
       "process_id" => process_id,
+      "issue_nonce" => SecureRandom.hex(16),
       "required_action" => required_action,
       "session_blob" => session.cookies_blob,
       "expires_at" => countdown_seconds.seconds.from_now.iso8601
@@ -226,6 +239,7 @@ class Provider::TradeRepublicClient
 
     pending = {
       "challenge_id" => challenge_id,
+      "issue_nonce" => SecureRandom.hex(16),
       "session_blob" => session.cookies_blob,
       "expires_at" => body["challengeExpiresAt"].presence || 120.seconds.from_now.iso8601,
       "qr_code_payload" => body["qrCodePayload"].presence,
@@ -306,12 +320,16 @@ class Provider::TradeRepublicClient
 
   def complete_login(pending_login_b64:, code: nil)
     pending = decode_pending(pending_login_b64)
+    if self.class.code_required?(pending)
+      raise InvalidChallenge, "Authenticator code is required" if code.blank?
+    elsif code.present?
+      raise InvalidChallenge, "Trade Republic login does not require an authenticator code"
+    end
     session = new_session(session_blob: pending.fetch("session_blob"))
     process_id = pending.fetch("process_id")
     headers = session.login_headers
 
-    if pending["required_action"] == "AUTHENTICATOR_VERIFICATION" && !pending["authenticator_verified"]
-      raise InvalidChallenge, "Authenticator code is required" if code.blank?
+    if self.class.code_required?(pending)
       response = session.post("/api/v2/auth/web/login/processes/#{escape_path(process_id)}/authenticator-verification", body: { code: code }, headers: headers)
       raise_http_error(response, login: true)
       pending["authenticator_verified"] = true
@@ -340,10 +358,7 @@ class Provider::TradeRepublicClient
   end
 
   def qr_login?(pending_login_b64:)
-    pending = JSON.parse(Base64.strict_decode64(pending_login_b64.to_s))
-    pending["challenge_id"].present?
-  rescue JSON::ParserError, ArgumentError
-    false
+    self.class.qr_challenge_id(pending_login_b64).present?
   end
 
   def login_stage(pending_login_b64:)
@@ -354,7 +369,7 @@ class Provider::TradeRepublicClient
     end
 
     pending = decode_pending(pending_login_b64)
-    if pending["required_action"] == "AUTHENTICATOR_VERIFICATION" && !pending["authenticator_verified"]
+    if self.class.code_required?(pending)
       "authenticator_code"
     else
       "waiting_for_approval"
@@ -377,7 +392,7 @@ class Provider::TradeRepublicClient
         interrupted_backfills: interrupted_backfills
       )
     rescue TimelineBackfillInterrupted => e
-      interrupted_backfills = interrupted_backfills.merge(e.topic => { reason: e.reason, cursor: e.cursor, events: e.events })
+      interrupted_backfills[e.topic] = e
       raise
     end
   end
@@ -385,7 +400,7 @@ class Provider::TradeRepublicClient
   def sync_once(session_txt:, known_newest_event_id:, timeline_max_pages:, timeline_cursors: {}, enrich_events: [], symbol_lookup_isins: [], known_instrument_symbols: {}, interrupted_backfills: {})
     session = new_session(session_blob: session_txt)
     account_response = session.get("/api/v2/auth/account")
-    if [ 401, 403 ].include?(account_response.code.to_i) && !waf_error?(account_response)
+    if account_response.code.to_i == 401 && !waf_error?(account_response)
       return Result.new(data: { "status" => "session_expired" })
     end
     raise_http_error(account_response)
@@ -421,18 +436,23 @@ class Provider::TradeRepublicClient
 
       positions = []
       position_warnings = []
+      positions_observed_at = nil
+      positions_membership_complete = false
       begin
         portfolio = subscribe(websocket, type: "compactPortfolioByType", secAccNo: account["securitiesAccountNumber"])
-        raise MalformedResponse, "Trade Republic portfolio response did not contain categories" unless portfolio.is_a?(Hash) && portfolio.key?("categories")
-        positions, position_warnings = normalize_positions(
+        observed_at = Time.current
+        positions, position_warnings, positions_membership_complete = normalize_positions(
           websocket,
           portfolio,
           sec_acc_no: account["securitiesAccountNumber"],
           known_instrument_symbols: known_instrument_symbols
         )
         warnings.concat(position_warnings)
-        domain_statuses["portfolio"] = "success"
-        domain_statuses["instrument_metadata"] = position_warnings.empty? ? "success" : "partial"
+        if positions_membership_complete
+          positions_observed_at = observed_at.iso8601(6)
+          domain_statuses["portfolio"] = "success"
+          domain_statuses["instrument_metadata"] = position_warnings.empty? ? "success" : "partial"
+        end
       rescue MalformedResponse, ProviderUnavailable => e
         raise if e.is_a?(TransientProviderError)
         warnings << "portfolio fetch failed: #{e.message}"
@@ -479,6 +499,8 @@ class Provider::TradeRepublicClient
           "currency" => money_currency(cash)
         }.compact),
         "positions" => positions,
+        "positions_observed_at" => positions_observed_at,
+        "positions_membership_complete" => positions_membership_complete,
         "events" => timeline&.events || [],
         "instrument_symbols" => instrument_symbols,
         "unresolved_symbol_isins" => unresolved_symbol_isins,
@@ -500,6 +522,32 @@ class Provider::TradeRepublicClient
   class << self
     def available? = !!defined?(WebSocket::Driver)
 
+    def qr_challenge_id(pending_login_b64)
+      identity = login_challenge_identity(pending_login_b64)
+      identity[1] if identity&.first == :qr
+    end
+
+    # A correctly bound continuation must still be able to report expiry.
+    # QR process IDs appear only after scanning; they are not the issuer ID.
+    def login_challenge_identity(pending_login_b64)
+      pending = JSON.parse(Base64.strict_decode64(pending_login_b64.to_s))
+      return unless pending.is_a?(Hash)
+
+      if pending.key?("challenge_id")
+        kind, id = :qr, pending["challenge_id"]
+      else
+        kind = code_required?(pending) ? :code : :approval
+        id = pending["process_id"]
+      end
+      [ kind, id, pending["issue_nonce"] ] if id.is_a?(String) && id.present?
+    rescue JSON::ParserError, ArgumentError
+      nil
+    end
+
+    def code_required?(pending)
+      pending["required_action"] == "AUTHENTICATOR_VERIFICATION" && pending["authenticator_verified"] != true
+    end
+
     # Stops the given topics' backfills that read further back in history.
     # Gap backfills fetch events newer than anything stored, so they keep
     # running.
@@ -513,7 +561,9 @@ class Provider::TradeRepublicClient
 
 
     def pending_timeline_backfills(timeline_cursors)
-      timeline_cursors.to_h.count { |_topic, state| state.is_a?(Hash) && state["backfill_cursor"].present? }
+      timeline_cursors.to_h.count do |_topic, state|
+        state.is_a?(Hash) && (state["backfill_cursor"].present? || state["backfill_head_gap"].present?)
+      end
     end
 
     def requires_trade_detail?(item)
@@ -688,8 +738,16 @@ class Provider::TradeRepublicClient
       Provider::TradeRepublicSession.new(phone_number: phone_number, pin: pin, session_blob: session_blob, device_id: @device_id)
     end
 
-    def waf_error?(response)
-      response_error_code(response).to_s.match?(/WAF|MISSING_REQUIRED_HEADER/)
+    def waf_error?(response, error_code: response_error_code(response))
+      return true if error_code.to_s.match?(/WAF|MISSING_REQUIRED_HEADER/)
+      return false unless response.code.to_i == 403
+
+      if response.is_a?(Net::HTTPResponse)
+        return true if response["Cf-Mitigated"].to_s.strip.casecmp?("challenge")
+        return true if %w[challenge captcha block].include?(response["X-Amzn-Waf-Action"].to_s.strip.downcase)
+        return true if response["Content-Type"].to_s.split(";", 2).first.to_s.strip.casecmp?("text/html")
+      end
+      response.body.to_s.b.match?(/\A\s*(?:<!doctype\s+html\b|<html\b)/i)
     end
 
     def require_pin!
@@ -698,7 +756,9 @@ class Provider::TradeRepublicClient
 
     def decode_pending(value)
       pending = JSON.parse(Base64.strict_decode64(value.to_s))
-      raise ArgumentError, "missing login process" unless pending["process_id"].present?
+      unless pending.is_a?(Hash) && !pending.key?("challenge_id") && pending["process_id"].is_a?(String) && pending["process_id"].present?
+        raise ArgumentError, "missing web login process"
+      end
       raise ArgumentError, "missing login session" unless pending["session_blob"].present?
       raise LoginExpired, "Trade Republic login process expired" if pending["expires_at"].present? && Time.iso8601(pending["expires_at"]) <= Time.current
       pending
@@ -708,7 +768,9 @@ class Provider::TradeRepublicClient
 
     def decode_qr_pending(value)
       pending = JSON.parse(Base64.strict_decode64(value.to_s))
-      raise ArgumentError, "missing QR challenge" unless pending["challenge_id"].present?
+      unless pending.is_a?(Hash) && pending["challenge_id"].is_a?(String) && pending["challenge_id"].present?
+        raise ArgumentError, "missing QR challenge"
+      end
       raise ArgumentError, "missing login session" unless pending["session_blob"].present?
       expires_at = pending["expires_at"].presence
       raise LoginExpired, "Trade Republic QR login expired" if expires_at && Time.iso8601(expires_at) <= Time.current
@@ -768,10 +830,10 @@ class Provider::TradeRepublicClient
     def raise_http_error(response, login: false)
       return if response.is_a?(Net::HTTPSuccess)
       error_code = response_error_code(response)
-      if waf_error?(response)
+      raise_login_error(response) if login
+      if waf_error?(response, error_code: error_code)
         raise WafRequired, "Trade Republic requires an AWS WAF browser token"
       end
-      raise_login_error(response) if login
       message = "Trade Republic request failed with HTTP #{response.code}"
       message += " (#{error_code})" if error_code.present?
       error_class = ERROR_STATUS.fetch(response.code.to_i, ProviderUnavailable)
@@ -795,10 +857,9 @@ class Provider::TradeRepublicClient
 
     def raise_login_error(response)
       return if response.is_a?(Net::HTTPSuccess)
-      code = begin
-        response_error_code(response)
-      rescue MalformedResponse
-        nil
+      code = response_error_code(response)
+      if waf_error?(response, error_code: code)
+        raise WafRequired, "Trade Republic requires an AWS WAF browser token"
       end
       raise LoginExpired, "Trade Republic login process expired" if response.code.to_i == 404
       if response.code.to_i == 409 && code.to_s == "ALREADY_PROCESSED"
@@ -812,7 +873,12 @@ class Provider::TradeRepublicClient
       body = parse_json(response)
       return unless body.is_a?(Hash)
 
-      body["errorCode"].presence || body.dig("errors", 0, "errorCode").presence
+      code = body["errorCode"]
+      return code if code.is_a?(String) && code.present?
+
+      first_error = body["errors"].first if body["errors"].is_a?(Array)
+      nested_code = first_error["errorCode"] if first_error.is_a?(Hash)
+      nested_code if nested_code.is_a?(String) && nested_code.present?
     rescue MalformedResponse
       nil
     end
@@ -884,56 +950,31 @@ class Provider::TradeRepublicClient
     # `known_instrument_symbols` are exchange tickers stored by earlier syncs;
     # those ISINs skip the instrument subscription.
     def normalize_positions(websocket, portfolio, sec_acc_no: nil, known_instrument_symbols: {})
-      raw_positions = Array(portfolio["categories"]).flat_map do |category|
-        Array(category["positions"]).map { |position| position.merge("categoryType" => category["categoryType"]) }
-      end
-      warnings = []
-      valid_positions = raw_positions.select do |position|
-        isin = position["instrumentId"].presence || position["isin"]
-        quantity = position["netSize"] || position["quantity"]
-        if isin.blank? || quantity.blank?
-          warnings << "malformed portfolio position skipped: missing #{isin.blank? ? "instrument ID" : "quantity"}"
-          false
-        else
-          true
-        end
-      end
+      valid_positions, warnings = validate_position_membership(portfolio)
+      return [ [], warnings, false ] if warnings.any?
+
       prices = {}
       instruments = {}
       known_symbols = stringify_instrument_symbols(known_instrument_symbols)
       private_market_quotes = private_markets_unit_prices(websocket, sec_acc_no) if valid_positions.any? { |p|
-        p["categoryType"].to_s == "privateMarkets"
+        p["categoryType"] == "privateMarkets"
       }
-
       valid_positions.each do |position|
-        isin = position["instrumentId"].presence || position["isin"]
-        next if prices.key?(isin)
-
-        private_market = position["categoryType"].to_s == "privateMarkets"
-        price = position_price(websocket, isin, position["categoryType"])
-        # Bond tickers are quoted in percent of par (e.g. 84.04 = 84.04%),
-        # while netSize is the nominal amount in currency units. Convert the
-        # ticker quote to a per-unit price so quantity * price yields the
-        # market value. Fallback prices below are already per unit.
-        price = bond_unit_price(price) if price.present? && position["categoryType"].to_s == "bonds"
-        price = private_market_quotes[isin] if price.blank? && private_market_quotes.present?
-        # Private-market funds have no exchange quote. Without a
-        # privateMarketsPositions unit price, value them at the average buy-in
-        # rather than zero. Other categories keep the unpriced warning.
-        price = decimal_string(position["averageBuyIn"] || position["avgCost"]) if price.blank? && private_market
-        # Non-numeric quotes ("N/A") and non-finite ones ("NaN", "Infinity")
-        # would corrupt the balance; keep the position unvalued instead.
-        price = nil unless finite_decimal(price)
-
-        if price.present?
-          prices[isin] = price
+        isin = position.fetch("isin")
+        ticker = position_price(websocket, isin, position["categoryType"])
+        private_quote = private_market_quotes&.[](isin) if position["categoryType"] == "privateMarkets"
+        candidates = [ ticker, private_quote, position_market_quote(position) ].compact
+        # A number without quote metadata must not hide available evidence.
+        quote = candidates.find { |candidate| candidate["price_currency"] && candidate["price_observed_at"] } ||
+          candidates.find { |candidate| candidate["price_currency"] } || candidates.first
+        if quote
+          prices[isin] = quote
         else
           warnings << "price unavailable for #{isin}; position kept without valuation"
         end
       end
       valid_positions.each do |position|
-        isin = position["instrumentId"].presence || position["isin"]
-        next if instruments.key?(isin)
+        isin = position.fetch("isin")
 
         if position["categoryType"].to_s == "bonds"
           instruments[isin] = bond_instrument(websocket, isin)
@@ -950,32 +991,65 @@ class Provider::TradeRepublicClient
       end
 
       positions = valid_positions.map do |position|
-        isin = position["instrumentId"].presence || position["isin"]
-        quantity = position["netSize"] || position["quantity"]
+        isin = position.fetch("isin")
         instrument = instruments[isin] || {}
         {
           "isin" => isin,
           "name" => instrument[:name].presence || position["name"],
           "category" => portfolio_category(position["categoryType"]),
           "instrument_type" => instrument[:instrument_type],
-          "quantity" => decimal_string(quantity),
+          "quantity" => position.fetch("quantity"),
           "average_cost" => decimal_string(position["averageBuyIn"] || position["avgCost"]),
-          "price" => prices[isin],
           "symbol" => instrument[:symbol],
           "exchange_slug" => instrument[:exchange_slug]
-        }.compact
+        }.compact.merge(prices.fetch(isin, {}))
+      end
+      [ positions, warnings, true ]
+    end
+
+    # Validate the entire membership payload before any optional quote lookup.
+    # Omitting one malformed row could turn incomplete membership into a sale.
+    def validate_position_membership(portfolio)
+      unless portfolio.is_a?(Hash) && portfolio["categories"].is_a?(Array)
+        return [ [], [ "malformed portfolio: categories must be an array" ] ]
+      end
+
+      positions = []
+      warnings = []
+      seen = Set.new
+      portfolio["categories"].each do |category|
+        unless category.is_a?(Hash) && category["categoryType"].is_a?(String) && category["categoryType"].present? && category["positions"].is_a?(Array)
+          warnings << "malformed portfolio: category must contain a type and positions array"
+          next
+        end
+        category["positions"].each do |position|
+          unless position.is_a?(Hash)
+            warnings << "malformed portfolio: position must be an object"
+            next
+          end
+          isin = position["instrumentId"].presence || position["isin"]
+          quantity_value = position["netSize"] || position["quantity"]
+          quantity = finite_decimal(quantity_value)
+          if !isin.is_a?(String) || !isin.match?(/\A[A-Z]{2}[A-Z0-9]{9}\d\z/)
+            reason = isin.blank? ? "missing instrument ID" : "invalid instrument ID"
+          elsif position["instrumentId"].present? && position["isin"].present? && position["instrumentId"] != position["isin"]
+            reason = "conflicting instrument IDs"
+          elsif !quantity || quantity.negative?
+            reason = quantity_value.blank? ? "missing quantity" : "invalid quantity"
+          elsif !seen.add?(isin)
+            reason = "duplicate instrument ID"
+          else
+            positions << position.merge("isin" => isin, "quantity" => decimal_string(quantity_value), "categoryType" => category["categoryType"])
+            next
+          end
+          warnings << "malformed portfolio position skipped: #{reason}"
+        end
       end
       [ positions, warnings ]
     end
 
-    def bond_unit_price(percent_price)
-      value = finite_decimal(percent_price)
-      (value / 100).to_s("F") if value
-    end
-
     def finite_decimal(value)
-      return nil if value.blank?
-
+      return unless value.is_a?(String) || value.is_a?(Numeric)
       decimal = BigDecimal(value.to_s)
       decimal if decimal.finite?
     rescue ArgumentError
@@ -984,28 +1058,24 @@ class Provider::TradeRepublicClient
 
     def position_price(websocket, isin, category_type)
       home_exchange = home_instrument_exchange_id(websocket, isin)
-      if home_exchange.present?
-        price = ticker_last_price(websocket, isin, home_exchange)
-        return price if price.present?
+      exchanges = category_type == "cryptos" ? CRYPTO_TICKER_EXCHANGES : TICKER_EXCHANGES
+      ([ home_exchange ].compact + exchanges).uniq.each do |exchange|
+        quote = ticker_last_price(websocket, isin, exchange)
+        next unless quote
+
+        # Trade Republic bond tickers price in percent of par, not per unit.
+        quote["price"] = (BigDecimal(quote.fetch("price")) / 100).to_s("F") if category_type == "bonds"
+        return quote
       end
-
-      exchanges = category_type.to_s == "cryptos" ? CRYPTO_TICKER_EXCHANGES : TICKER_EXCHANGES
-      exchanges.each do |exchange|
-        next if exchange == home_exchange
-
-        price = ticker_last_price(websocket, isin, exchange)
-        return price if price.present?
-      end
-
       nil
     end
 
     def home_instrument_exchange_id(websocket, isin)
-      home = optional_subscribe(websocket, type: "homeInstrumentExchange", id: isin)
+      home = subscribe(websocket, type: "homeInstrumentExchange", id: isin)
       return nil unless home.is_a?(Hash)
 
       (home["exchangeId"].presence || home["id"].presence || home["slug"].presence).to_s.strip.upcase.presence
-    rescue TransientProviderError, RateLimited
+    rescue AuthenticationRequired, LoginExpired, TransientProviderError, RateLimited
       raise
     rescue Error
       nil
@@ -1013,13 +1083,21 @@ class Provider::TradeRepublicClient
 
     def ticker_last_price(websocket, isin, exchange)
       ticker = subscribe(websocket, type: "ticker", id: "#{isin}.#{exchange}")
-      price = ticker.dig("last", "price") if ticker.is_a?(Hash)
-      decimal_string(price) if price.present?
+      last = ticker["last"] if ticker.is_a?(Hash)
+      return unless last.is_a?(Hash)
+
+      quote = normalized_position_quote(last["price"], last, source: "ticker", context: ticker)
+      return unless quote && quote["price_observed_at"] && finite_decimal(quote["price"])&.positive?
+
+      currency = quote["price_currency"]
+      quote if currency && Money::Currency.new(currency).iso_code == currency
+    rescue Money::Currency::UnknownCurrencyError
+      nil
     rescue Timeout
       # A hung ticker feed must not block the rest of the exchange list or the
-      # private-markets / cost-basis fallbacks below.
+      # broker market-value fallbacks below.
       nil
-    rescue TransientProviderError, RateLimited
+    rescue AuthenticationRequired, LoginExpired, TransientProviderError, RateLimited
       raise
     rescue Error
       nil
@@ -1033,14 +1111,15 @@ class Provider::TradeRepublicClient
       payload = optional_subscribe(websocket, type: "privateMarketsPositions", secAccNo: sec_acc_no)
       return {} unless payload.is_a?(Hash)
 
-      Array(payload["positions"]).each_with_object({}) do |position, prices|
+      return {} unless payload["positions"].is_a?(Array)
+
+      payload["positions"].each_with_object({}) do |position, prices|
         next unless position.is_a?(Hash)
-
         isin = position["instrumentId"].presence || position["isin"]
-        next if isin.blank?
+        next unless isin.is_a?(String) && isin.present?
 
-        unit_price = private_markets_unit_price(position)
-        prices[isin] = unit_price if unit_price.present?
+        quote = private_markets_unit_price(position) || position_market_quote(position)
+        prices[isin] = quote if quote
       end
     rescue TransientProviderError, RateLimited
       raise
@@ -1049,31 +1128,66 @@ class Provider::TradeRepublicClient
     end
 
     def private_markets_unit_price(position)
-      quantity = decimal_string(position["netSize"] || position["quantity"] || position["size"])
-      qty = quantity.present? ? BigDecimal(quantity) : nil
+      candidates = [ position.slice("unitPrice", "nav", "price"), position["positionReturn"], position["quotation"] ]
+      candidates.each do |section|
+        next unless section.is_a?(Hash)
 
-      explicit = decimal_string(
-        position["unitPrice"] ||
-        position["nav"] ||
-        position["price"] ||
-        position.dig("positionReturn", "price") ||
-        position.dig("positionReturn", "unitPrice") ||
-        position.dig("quotation", "price")
-      )
-      return explicit if explicit.present?
+        %w[unitPrice nav price].each do |field|
+          quote = normalized_position_quote(section[field], section, source: "market_value", context: position)
+          return quote if quote
+        end
+      end
+      nil
+    end
 
-      total = money_amount(
-        position["positionReturn"] ||
-        position["currentValue"] ||
-        position["marketValue"] ||
-        position["netValue"] ||
-        position["value"]
-      )
-      total_s = decimal_string(total)
-      return nil if total_s.blank? || qty.nil? || qty.zero?
+    def position_market_quote(position)
+      qty = finite_decimal(position["netSize"] || position["quantity"] || position["size"])
+      return unless qty&.positive?
 
-      decimal_string(BigDecimal(total_s) / qty)
-    rescue ArgumentError
+      # Only these fields are position values; never recursively search the
+      # payload for any amount (which can be buy-in, gain/loss, or fees).
+      %w[marketValue currentValue netValue].each do |field|
+        value = position[field]
+        quote = normalized_position_quote(value, {}, source: "market_value", context: position)
+        next unless quote && quote["price_currency"]
+
+        quote["price"] = (BigDecimal(quote.fetch("price")) / qty).to_s("F")
+        return quote
+      end
+      nil
+    end
+
+    def normalized_position_quote(value, fields, source:, context:)
+      metadata = value.is_a?(Hash) ? value : {}
+      amount = value.is_a?(Hash) ? (value["amount"] || value["value"]) : value
+      price = finite_decimal(amount)
+      return unless price && !price.negative?
+
+      currency = metadata["currency"] || fields["currency"] || context["currency"]
+      currency = currency.strip.upcase if currency.is_a?(String)
+      currency = nil unless currency.is_a?(String) && currency.match?(/\A[A-Z]{3}\z/)
+      # Root-level time is not the trade/mark time. Only read a timestamp
+      # from the actual quote or, for a ticker, its `last` record.
+      timestamp = metadata["timestamp"] || metadata["time"] || fields["timestamp"] || fields["time"]
+      {
+        "price" => decimal_string(amount),
+        "price_currency" => currency,
+        "price_observed_at" => position_quote_time(timestamp),
+        "price_source" => source
+      }
+    end
+
+    def position_quote_time(value)
+      time = case value
+      when Integer
+        return unless value.positive?
+        Time.at(value >= 100_000_000_000 ? Rational(value, 1000) : value)
+      when String
+        return unless value.match?(/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\z/)
+        Time.iso8601(value)
+      end
+      time.utc.iso8601(6) if time && time <= Time.current
+    rescue ArgumentError, RangeError
       nil
     end
 
@@ -1356,38 +1470,53 @@ class Provider::TradeRepublicClient
     # The per-topic newest event is authoritative. The item's single
     # newest_event_id only seeds topics synced before per-topic state existed.
     def sync_timeline_topic(websocket, topic:, state:, fallback_newest_event_id:, max_pages:, interrupted_backfill: nil)
+      state = interrupted_backfill.state if interrupted_backfill
       known_newest_event_id = state["newest_event_id"].presence || fallback_newest_event_id.presence
       head = collect_timeline_topic(websocket, topic: topic, known_newest_event_id: known_newest_event_id, max_pages: max_pages)
-      events = head.events
-      warnings = head.warnings.dup
+      events = head.events + (interrupted_backfill&.events || [])
+      warnings = head.warnings + (interrupted_backfill&.warnings || [])
       head_complete = head.outcome != :stalled
 
       if head_complete
         state = state.merge("newest_event_id" => head.newest_event_id || known_newest_event_id).compact
         if head.outcome == :budget_exhausted
-          # A gap stops at the previous newest event. A backfill that was still
-          # running is replaced, so the new one reads down to its stop event
-          # (or to the end of the topic) to cover that range too.
-          stop_event_id = state["backfill_cursor"].present? ? state["backfill_stop_event_id"] : known_newest_event_id
-          state = start_timeline_backfill(state, topic: topic, cursor: head.cursor, stop_event_id: stop_event_id, warnings: warnings)
+          if interrupted_backfill || state["backfill_head_gap"].present?
+            # Keep the retry's fresh gap separate from the failed continuation.
+            # If a newer gap is already queued, extend through its stop event.
+            gap = state["backfill_head_gap"]
+            stop_event_id = gap ? gap["backfill_stop_event_id"] : known_newest_event_id
+            gap_state = start_timeline_backfill({}, topic: topic, cursor: head.cursor, stop_event_id: stop_event_id, warnings: warnings)
+            state = with_timeline_head_gap(state, gap_state) if gap_state.present?
+          else
+            # The new cursor walks through the existing backfill's range too.
+            stop_event_id = state["backfill_cursor"].present? ? state["backfill_stop_event_id"] : known_newest_event_id
+            state = start_timeline_backfill(state, topic: topic, cursor: head.cursor, stop_event_id: stop_event_id, warnings: warnings)
+          end
         end
       end
 
-      if interrupted_backfill
-        # The websocket failed during this topic's backfill, and the sync is
-        # now being retried without it. The pages read before the failure are
-        # kept and the backfill resumes at the failed page on the next sync.
-        # Backfills of other topics still run.
-        if state["backfill_cursor"].present?
-          events += interrupted_backfill[:events]
-          state = timeline_backfill_stopped(state, cursor: interrupted_backfill[:cursor], topic: topic, reason: interrupted_backfill[:reason], warnings: warnings)
+      unless interrupted_backfill
+        gap = state["backfill_head_gap"]
+        lane = gap || state.slice(*TIMELINE_BACKFILL_KEYS)
+        if lane["backfill_cursor"].present?
+          backfill_events, next_lane, interruption = continue_timeline_backfill(websocket, topic: topic, state: lane, max_pages: max_pages, warnings: warnings)
+          events += backfill_events
+          state = gap ? with_timeline_head_gap(state, next_lane) : state.except(*TIMELINE_BACKFILL_KEYS).merge(next_lane)
+          if interruption
+            raise TimelineBackfillInterrupted.new(
+              "Trade Republic timeline backfill for #{topic} was interrupted",
+              topic: topic, reason: interruption.error.class.name.demodulize, cursor: interruption.cursor,
+              events: events, state: state, warnings: warnings
+            )
+          end
         end
-      elsif state["backfill_cursor"].present?
-        backfill_events, state = continue_timeline_backfill(websocket, topic: topic, state: state, max_pages: max_pages, warnings: warnings)
-        events += backfill_events
       end
 
       TopicSync.new(events: events, newest_event_id: head.newest_event_id, warnings: warnings, head_complete: head_complete, state: state)
+    end
+
+    def with_timeline_head_gap(state, gap)
+      gap.present? ? state.merge("backfill_head_gap" => gap) : state.except("backfill_head_gap")
     end
 
     def start_timeline_backfill(state, topic:, cursor:, stop_event_id:, warnings:)
@@ -1397,7 +1526,7 @@ class Provider::TradeRepublicClient
       state.merge("backfill_cursor" => cursor, "backfill_stop_event_id" => stop_event_id).compact
     end
 
-    # Returns the backfilled events and the topic state for the next sync.
+    # Returns the events, next lane state, and any transport interruption.
     def continue_timeline_backfill(websocket, topic:, state:, max_pages:, warnings:)
       pass = collect_timeline_topic(
         websocket,
@@ -1416,17 +1545,20 @@ class Provider::TradeRepublicClient
         [ pass.events, next_state ]
       else
         reason = pass.error&.class&.name&.demodulize || "pagination stalled"
-        if pass.error.is_a?(Timeout) || pass.error.is_a?(TransientProviderError)
-          raise TimelineBackfillInterrupted.new(
-            "Trade Republic timeline backfill for #{topic} was interrupted",
-            topic: topic,
-            reason: reason,
-            cursor: pass.cursor,
-            events: pass.events
-          )
+        if pass.error.is_a?(MalformedResponse)
+          # A malformed page is not evidence of completion. Resume at the
+          # first unvalidated page without spending the transport retry budget.
+          warnings << "timeline history backfill failed for #{topic} (#{reason})"
+          next_state = if pass.cursor == state["backfill_cursor"]
+            state
+          else
+            start_timeline_backfill(state, topic: topic, cursor: pass.cursor, stop_event_id: state["backfill_stop_event_id"], warnings: warnings)
+          end
+          return [ pass.events, next_state ]
         end
-
-        [ pass.events, timeline_backfill_stopped(state, cursor: pass.cursor, topic: topic, reason: reason, warnings: warnings) ]
+        next_state = timeline_backfill_stopped(state, cursor: pass.cursor, topic: topic, reason: reason, warnings: warnings)
+        interruption = pass if pass.error.is_a?(Timeout) || pass.error.is_a?(TransientProviderError)
+        [ pass.events, next_state, interruption ]
       end
     end
 
@@ -1479,7 +1611,7 @@ class Provider::TradeRepublicClient
         payload = { type: topic }
         payload[:after] = cursor if cursor
         begin
-          response = subscribe(websocket, payload)
+          page_items, next_cursor = validated_timeline_page(subscribe(websocket, payload))
         rescue Timeout, MalformedResponse, ProviderUnavailable => e
           # The newest pages fail as a whole; a backfill keeps what it read.
           raise if start_cursor.nil?
@@ -1488,15 +1620,13 @@ class Provider::TradeRepublicClient
           outcome = :failed
           break
         end
-        page_items = response.is_a?(Hash) ? Array(response["items"]) : []
         items.concat(page_items)
         if known_newest_event_id.present? && page_items.any? { |item| item["id"].to_s == known_newest_event_id.to_s }
           outcome = :caught_up
           break
         end
         # An empty page only ends the topic when it carries no next cursor.
-        next_cursor = response.dig("cursors", "after") if response.is_a?(Hash)
-        break if next_cursor.blank?
+        break if next_cursor.nil?
         if seen_cursors.include?(next_cursor)
           warnings << "timeline pagination cursor repeated for #{topic}"
           outcome = :stalled
@@ -1514,6 +1644,23 @@ class Provider::TradeRepublicClient
         cursor: cursor,
         error: error
       )
+    end
+
+    def validated_timeline_page(response)
+      unless response.is_a?(Hash) && response["items"].is_a?(Array) && response["items"].all?(Hash)
+        raise MalformedResponse, "Trade Republic timeline page did not contain an items array of objects"
+      end
+
+      cursors = response["cursors"]
+      unless cursors.nil? || cursors.is_a?(Hash)
+        raise MalformedResponse, "Trade Republic timeline page contained invalid cursors"
+      end
+      after = cursors&.fetch("after", nil)
+      unless after.nil? || after.is_a?(Integer) || (after.is_a?(String) && after.present?)
+        raise MalformedResponse, "Trade Republic timeline page contained an invalid continuation"
+      end
+
+      [ response.fetch("items"), after ]
     end
 
     def build_skeleton_event(item, warnings: nil)

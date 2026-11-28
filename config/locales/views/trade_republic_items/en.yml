@@ -17,7 +17,7 @@ en:
     trade_republic_item:
       deletion_in_progress: Deletion in progress
       syncing: Syncing
-      requires_update: Re-authentication required
+      requires_update: Trade Republic sessions usually expire after about 24 hours. Reconnect to import new activity and updated quantities. Known positions can still be repriced when market quotes are available.
       session_expires_in: "Login expires in %{time} (%{at})."
       error: Error
       synced: Synced %{time} ago. %{summary}.
@@ -30,7 +30,7 @@ en:
       no_accounts_discovered_description: Complete the login and run a sync to discover your account.
       data_quality:
         title: Data quality and sync details
-        repair: Repair imported data
+        repair: Refresh known position values
         positions:
           one: "%{count} position"
           other: "%{count} positions"
@@ -95,7 +95,7 @@ en:
     sync:
       errors:
         phone_number_missing: Trade Republic phone number is missing.
-        reauthentication_required: Trade Republic session missing or expired. Re-connect from Settings > Providers.
+        reauthentication_required: Trade Republic is not ready to sync. Complete sign-in or reconnect from Settings > Providers.
       status:
         checking_credentials: Checking Trade Republic credentials...
         importing_account: Importing Trade Republic account...
@@ -106,7 +106,14 @@ en:
         processing_activity: Processing positions and activity...
         calculating_balances: Calculating balances...
     repair:
-      scheduled: Trade Republic data repair scheduled.
+      scheduled: Trade Republic position valuation queued. This does not import broker activity.
+      unavailable: No dedicated Trade Republic position account is linked. No valuation was queued.
+      scheduling_failed: The local valuation could not be queued. Please try again.
+    setup_feedback:
+      valuation_failed: The account is linked, but its local position values could not be refreshed.
+      local_retry_queued: The account is linked. A local valuation retry was queued; it will not import broker activity.
+      broker_sync_not_queued: The account is linked, but a broker sync could not be queued. Try syncing from Settings > Providers.
+      crypto_split_blocked: Crypto was not linked because it cannot be safely separated from the linked Trade Republic portfolio.
     sync_status:
       no_accounts: No Trade Republic account discovered yet
       all_linked:
@@ -151,10 +158,9 @@ en:
       login_expired: The login request expired. Please start again.
     link_existing_account:
       not_found: Account or Trade Republic configuration not found.
-      only_manual_investment: Only manual investment accounts can be linked to Trade Republic.
+      only_manual_investment: Select an eligible manual account that is not linked to another provider.
       already_linked: This Trade Republic account is already linked.
       success: Successfully linked to Trade Republic account.
-      processing_failed: The account was linked, but its initial data processing failed. A sync has been scheduled; check the debug log if it remains incomplete.
       failed: Failed to link Trade Republic account.
     complete_account_setup:
       success:

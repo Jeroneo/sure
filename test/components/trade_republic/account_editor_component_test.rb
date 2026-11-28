@@ -67,6 +67,10 @@ class TradeRepublic::AccountEditorComponentTest < ViewComponent::TestCase
   test "the connection whose QR login just started renders expanded with its QR code" do
     healthy = trade_republic_items(:configured_item)
     other = trade_republic_items(:no_session_item)
+    healthy.update!(pending_login_state: Base64.strict_encode64({
+      challenge_id: "fresh-qr-challenge", issue_nonce: "fresh-qr-issuance",
+      session_blob: "{}", expires_at: 2.minutes.from_now.iso8601
+    }.to_json))
 
     render_inline(TradeRepublic::AccountEditorComponent.new(
       items: [ healthy, other ],

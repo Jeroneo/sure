@@ -15,7 +15,7 @@ class TradeRepublicItem::Importer
     @provider = provider
   end
 
-  def import
+  def import(generation: trade_republic_item.capture_auth_generation)
     result = provider.sync(
       session_txt: trade_republic_item.session_blob,
       known_newest_event_id: known_newest_event_id,
@@ -29,26 +29,33 @@ class TradeRepublicItem::Importer
     domain_statuses = normalized_domain_statuses(data)
 
     if data["status"] == "session_expired"
-      trade_republic_item.update!(status: :requires_update)
+      trade_republic_item.with_auth_generation(generation) { trade_republic_item.update!(status: :requires_update) }
       raise Provider::TradeRepublicClient::AuthenticationRequired,
         "Trade Republic session expired. Re-authentication required."
     end
 
     capped_topics = []
-    ActiveRecord::Base.transaction do
+    committed_generation = nil
+    accepted = trade_republic_item.with_auth_generation(generation) do
       capped_topics = upsert_account(data, domain_statuses: domain_statuses)
       trade_republic_item.update!(
         status: :good,
+        brokerage_account_id: data.fetch("account").fetch("brokerage_account_id"),
         newest_event_id: timeline_cursor_for(data, domain_statuses),
         timeline_cursors: timeline_cursors_for(data, domain_statuses, capped_topics: capped_topics),
         session_blob: data["session_txt"].presence || trade_republic_item.session_blob
       )
+      committed_generation = trade_republic_item.auth_generation
+    end
+    unless accepted
+      raise TradeRepublicItem::SupersededAuthentication, "Trade Republic connection changed while the broker request was in progress."
     end
 
     record_provider_warnings(Array(data["warnings"]) + importer_warnings(capped_topics: capped_topics))
 
     {
       success: true,
+      item_generation: committed_generation,
       detail_backfill_count: data["detail_backfill_count"].to_i,
       timeline_backfill_count: Provider::TradeRepublicClient.pending_timeline_backfills(trade_republic_item.timeline_cursors)
     }
@@ -70,19 +77,30 @@ class TradeRepublicItem::Importer
         raise Provider::TradeRepublicClient::MalformedResponse,
           "Trade Republic response did not contain a brokerage account ID"
       end
+      trade_republic_item.check_brokerage_identity!(account_id)
       currency = account_info["currency"].presence ||
                  trade_republic_item.currency.presence ||
                  trade_republic_item.family.currency
       portfolio_account = trade_republic_item.trade_republic_accounts.find_by(kind: "portfolio")
+      cash_account = trade_republic_item.trade_republic_accounts.find_by(kind: "cash")
+      amount, denomination = booked_cash(data["cash"], currency: currency) if domain_statuses["cash"] == "success"
+      if (wallet = cash_account&.current_account) && (amount.nil? || denomination != wallet.currency)
+        # The Cash processor would otherwise date even a retained balance as
+        # a new observation. Do not enter account processing with stale Cash.
+        raise Provider::TradeRepublicClient::MalformedResponse,
+          "Trade Republic booked cash is unavailable or is not denominated in the linked Cash currency"
+      end
 
       portfolio_capped = upsert_kind(
         kind: "portfolio",
         external_id: account_id,
         name: build_account_name(account_id, kind: "portfolio"),
         currency: currency,
-        current_balance: portfolio_balance(data, fallback: portfolio_account&.current_balance),
+        current_balance: positions_value(data["positions"], currency: currency, account: portfolio_account),
         cash_balance: 0,
-        positions: Array(data["positions"]),
+        positions: data["positions"],
+        membership_complete: data["positions_membership_complete"],
+        positions_observed_at: data["positions_observed_at"],
         events: data["events"],
         topic_event_ids: data["timeline_topic_event_ids"],
         instrument_symbols: data["instrument_symbols"],
@@ -97,9 +115,9 @@ class TradeRepublicItem::Importer
         kind: "cash",
         external_id: "cash:#{account_id}",
         name: build_account_name(account_id, kind: "cash"),
-        currency: currency,
-        current_balance: cash_balance(data),
-        cash_balance: cash_balance(data),
+        currency: denomination || cash_account&.currency || currency,
+        current_balance: amount,
+        cash_balance: amount,
         positions: [],
         events: Array(data["events"]),
         topic_event_ids: data["timeline_topic_event_ids"],
@@ -121,15 +139,16 @@ class TradeRepublicItem::Importer
       return if crypto.nil? && !holds_or_traded_crypto?(portfolio)
 
       crypto ||= trade_republic_item.trade_republic_accounts.build(kind: "crypto")
+      value = positions_value(crypto_positions(portfolio), currency: currency, account: crypto) if domain_statuses["portfolio"] == "success"
 
       crypto.assign_attributes(
-        trade_republic_account_id: "crypto:#{account_id}",
+        trade_republic_account_id: crypto.account_provider ? crypto.trade_republic_account_id : "crypto:#{account_id}",
         name: build_account_name(account_id, kind: "crypto"),
         currency: currency,
         cash_balance: 0
       )
       if domain_statuses["portfolio"] == "success"
-        crypto.current_balance = positions_value(crypto_positions(portfolio), fallback: crypto.current_balance)
+        crypto.current_balance = value
       end
       crypto.save!
     end
@@ -147,31 +166,30 @@ class TradeRepublicItem::Importer
       Array(portfolio&.raw_positions_payload).select { |position| TradeRepublicAccount.crypto_position?(position) }
     end
 
-    def upsert_kind(kind:, external_id:, name:, currency:, current_balance:, cash_balance:, positions:, events:, instrument_symbols:, warnings:, domain_statuses:, topic_event_ids: nil, unresolved_symbol_isins: [])
+    def upsert_kind(kind:, external_id:, name:, currency:, current_balance:, cash_balance:, positions:, events:, instrument_symbols:, warnings:, domain_statuses:, topic_event_ids: nil, unresolved_symbol_isins: [], positions_observed_at: nil, membership_complete: nil)
       tr_account = trade_republic_item.trade_republic_accounts.find_by(trade_republic_account_id: external_id) ||
                     trade_republic_item.trade_republic_accounts.find_or_initialize_by(kind: kind)
       portfolio_status = domain_statuses["portfolio"]
-      cash_status = domain_statuses["cash"]
       timeline_status = domain_statuses["timeline"]
-      domain_status = kind == "portfolio" ? portfolio_status : cash_status
       capped_topics = []
       attrs = {
-        trade_republic_account_id: external_id,
+        trade_republic_account_id: tr_account.account_provider ? tr_account.trade_republic_account_id : external_id,
         name: name,
         currency: currency
       }
 
-      if domain_status != "failed"
-        if kind == "portfolio"
+      if kind == "portfolio"
+        if portfolio_status != "failed"
           attrs[:current_balance] = portfolio_status == "success" ? current_balance : tr_account.current_balance
           attrs[:cash_balance] = cash_balance
           attrs[:raw_positions_payload] = merge_position_prices(tr_account.raw_positions_payload, positions)
-          attrs[:holdings_snapshot_complete] = portfolio_status == "success" && Array(warnings).empty?
-          attrs[:last_positions_sync] = Time.current
-        else
-          attrs[:current_balance] = current_balance
-          attrs[:cash_balance] = cash_balance
+          attrs[:holdings_snapshot_complete] = portfolio_status == "success" &&
+            (membership_complete.nil? ? Array(warnings).empty? : membership_complete == true)
+          attrs[:last_positions_sync] = positions_observed_at.present? ? Time.iso8601(positions_observed_at) : Time.current
         end
+      elsif !cash_balance.nil?
+        attrs[:current_balance] = current_balance
+        attrs[:cash_balance] = cash_balance
       end
 
       if timeline_status != "failed"
@@ -192,15 +210,24 @@ class TradeRepublicItem::Importer
 
     def normalized_domain_statuses(data)
       explicit = data["domain_statuses"]
-      return explicit.stringify_keys if explicit.is_a?(Hash)
+      if explicit.is_a?(Hash)
+        statuses = explicit.stringify_keys
+        statuses["portfolio"] = "failed" unless position_membership_valid?(data)
+        return statuses
+      end
 
       {
         "account_metadata" => data["account"].present? ? "success" : "failed",
         "cash" => data.key?("cash") && data["cash"].present? ? "success" : "failed",
-        "portfolio" => data.key?("positions") ? "success" : "failed",
+        "portfolio" => position_membership_valid?(data) ? "success" : "failed",
         "timeline" => data.key?("events") ? "success" : "failed",
         "instrument_metadata" => position_warnings(data).empty? ? "success" : "partial"
       }
+    end
+
+    def position_membership_valid?(data)
+      data["positions"].is_a?(Array) &&
+        (!data.key?("positions_membership_complete") || data["positions_membership_complete"] == true)
     end
 
     def position_warnings(data)
@@ -211,11 +238,17 @@ class TradeRepublicItem::Importer
     end
 
     def merge_position_prices(existing, incoming)
-      previous_prices = Array(existing).to_h do |position|
-        [ position["isin"], position["price"] ]
-      end
+      previous_positions = Array(existing).grep(Hash).index_by { |position| position["isin"] }
       Array(incoming).map do |position|
-        position["price"].present? ? position : position.merge("price" => previous_prices[position["isin"]])
+        price = parse_decimal(position["price"])
+        next position if price && !price.negative?
+
+        unpriced = position.except("price", "price_currency", "price_observed_at", "price_source", "price_carried_forward")
+        previous = previous_positions[position["isin"]]
+        historical_price = parse_decimal(previous&.fetch("price", nil))
+        next unpriced unless historical_price && !historical_price.negative?
+
+        unpriced.merge(previous.slice("price", "price_currency", "price_observed_at", "price_source"), "price_carried_forward" => true)
       end
     end
 
@@ -455,32 +488,30 @@ class TradeRepublicItem::Importer
       event[:category].to_s
     end
 
-    # Exact decimal math: cash + Σ(quantity × price). Positions lacking a
-    # validated price remain visible in the raw payload but contribute zero
-    # until Trade Republic provides a current quote.
-    def cash_balance(data)
-      parse_decimal(data.dig("cash", "amount")) ||
-        parse_decimal(data.dig("cash", "value")) || BigDecimal("0")
+    def booked_cash(cash, currency:)
+      return unless cash.is_a?(Hash) && cash["currency"].is_a?(String) && currency.is_a?(String)
+      denomination = cash["currency"].strip.upcase
+      return unless denomination.match?(/\A[A-Z]{3}\z/) && denomination == currency.strip.upcase
+      Money::Currency.new(denomination)
+
+      value = cash["amount"]
+      return unless value.is_a?(String) || value.is_a?(Numeric)
+      value = value.to_s.strip
+      return unless value.match?(/\A[+-]?\d+(?:\.\d+)?\z/)
+      amount = parse_decimal(value)
+      # The provider cache uses numeric(19,4). Reject rather than round an
+      # unrepresentable observation (in particular, a nonzero amount to zero).
+      return unless amount && amount.abs < 10**15 && amount == amount.round(4)
+      [ amount, denomination ]
+    rescue Money::Currency::UnknownCurrencyError
+      nil
     end
 
-    def portfolio_balance(data, fallback: nil)
-      positions_value(Array(data["positions"]), fallback: fallback)
-    end
-
-    def positions_value(positions, fallback: nil)
-      return BigDecimal("0") if positions.empty?
-
-      values = positions.map do |position|
-        quantity = parse_decimal(position["quantity"])
-        price = parse_decimal(position["price"])
-        next if quantity.nil? || price.nil?
-
-        quantity * price
-      end
-
-      return fallback if fallback.present? && values.any?(&:nil?)
-
-      values.compact.sum(BigDecimal("0"))
+    # The importer does not convert FX. A foreign or unpriced row leaves
+    # the last broker total intact until all of the positions can be valued.
+    def positions_value(positions, currency:, account:)
+      TradeRepublicAccount::BalanceMaterializer.broker_positions_value(positions, currency: currency) ||
+        (account.current_balance if account&.currency == currency)
     end
 
     def build_account_name(account_id, kind:)

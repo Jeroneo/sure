@@ -8,20 +8,22 @@ class TradeRepublicItem::Syncer
   end
 
   def perform_sync(sync)
+    generation = trade_republic_item.capture_auth_generation
     sync.update!(status_text: I18n.t("trade_republic_items.sync.status.checking_credentials")) if sync.respond_to?(:status_text)
     unless trade_republic_item.credentials_configured?
-      trade_republic_item.update!(status: :requires_update)
       raise Provider::TradeRepublicClient::ConfigurationError,
         I18n.t("trade_republic_items.sync.errors.phone_number_missing")
     end
+    return refresh_positions_after_expiry(sync) if trade_republic_item.session_expired?
+
     unless trade_republic_item.ready_for_sync?
-      trade_republic_item.update!(status: :requires_update)
       raise Provider::TradeRepublicClient::AuthenticationRequired,
         I18n.t("trade_republic_items.sync.errors.reauthentication_required")
     end
 
     sync.update!(status_text: I18n.t("trade_republic_items.sync.status.importing_account")) if sync.respond_to?(:status_text)
-    import_result = trade_republic_item.import_latest_data
+    import_result = trade_republic_item.import_latest_data(generation: generation)
+    generation = import_result[:item_generation] || generation if import_result.is_a?(Hash)
     collect_trade_republic_quality_stats(sync, import_result: import_result)
 
     sync.update!(status_text: I18n.t("trade_republic_items.sync.status.checking_configuration")) if sync.respond_to?(:status_text)
@@ -30,11 +32,12 @@ class TradeRepublicItem::Syncer
     unlinked_accounts = trade_republic_item.trade_republic_accounts.left_joins(:account_provider).where(account_providers: { id: nil })
     linked_accounts = trade_republic_item.trade_republic_accounts.joins(:account).merge(Account.visible)
 
-    if unlinked_accounts.any?
-      trade_republic_item.update!(pending_account_setup: true)
+    needs_setup = unlinked_accounts.any?
+    unless trade_republic_item.with_auth_generation(generation) { trade_republic_item.update!(pending_account_setup: needs_setup) }
+      raise TradeRepublicItem::SupersededAuthentication, "Trade Republic connection changed during broker sync."
+    end
+    if needs_setup
       sync.update!(status_text: I18n.t("trade_republic_items.sync.status.accounts_need_setup", count: unlinked_accounts.count)) if sync.respond_to?(:status_text)
-    else
-      trade_republic_item.update!(pending_account_setup: false)
     end
 
     if linked_accounts.any?
@@ -62,7 +65,9 @@ class TradeRepublicItem::Syncer
   rescue Provider::TradeRepublicClient::AuthenticationRequired,
          Provider::TradeRepublicClient::LoginExpired,
          Provider::TradeRepublicClient::ConfigurationError => e
-    trade_republic_item.update!(status: :requires_update)
+    trade_republic_item.with_auth_generation(generation) do
+      trade_republic_item.update!(status: :requires_update) if trade_republic_item.pending_login_state.blank?
+    end
     collect_health_stats(sync, errors: [ { message: e.message, category: "auth_error" } ])
     raise
   rescue Provider::TradeRepublicClient::Error => e
@@ -77,6 +82,22 @@ class TradeRepublicItem::Syncer
   end
 
   private
+
+    # A queued job can outlive the fixed refresh-token expiry. Reconnect is
+    # needed for new broker activity, not for revaluing known local positions.
+    def refresh_positions_after_expiry(sync)
+      sync.update!(status_text: I18n.t("trade_republic_items.sync.errors.reauthentication_required")) if sync.respond_to?(:status_text)
+      merge_sync_stats(sync, {
+        "tr_broker_sync_status" => "requires_reconnect",
+        "tr_broker_sync_skipped" => true
+      })
+      trade_republic_item.trade_republic_accounts.filter_map do |provider_account|
+        provider_account.usable_account if provider_account.local_valuation_retryable?
+      end.uniq.each do |account|
+        account.sync_later(parent_sync: sync, window_start_date: sync.window_start_date, window_end_date: sync.window_end_date)
+      end
+      { status: :requires_reconnect, broker_skipped: true }
+    end
 
     def raise_if_failed_results!(results, stage:)
       failed = Array(results).select { |result| result.is_a?(Hash) && result[:success] == false }

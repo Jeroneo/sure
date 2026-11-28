@@ -338,19 +338,36 @@ module TradeRepublicAccount::DataHelpers
       return unless account.present? && to_security.present?
 
       @rematched_isins ||= Set.new
-      return unless @rematched_isins.add?([ isin.to_s, to_security.id ])
+      key = [ isin.to_s, to_security.id ]
+      return if @rematched_isins.include?(key)
 
       from_security = Security.find_by(ticker: isin)
-      return unless from_security
-      return if from_security.id == to_security.id
-      return unless account.holdings.where(security_id: from_security.id).exists? ||
-        account.trades.where(security_id: from_security.id).exists?
+      return unless from_security && from_security.id != to_security.id
 
-      account.trades.where(security_id: from_security.id).update_all(
-        security_id: to_security.id,
-        updated_at: Time.current
-      )
-      rematch_holdings_from_isin!(from_security, to_security)
+      Trade.transaction(requires_new: true) do
+        trade_ids = rematchable_trade_ids!(from_security)
+        next unless trade_ids.any? || account.holdings.where(security_id: from_security.id).exists?
+
+        Trade.where(id: trade_ids).update_all(security_id: to_security.id, updated_at: Time.current) if trade_ids.any?
+        rematch_holdings_from_isin!(from_security, to_security)
+      end
+      @rematched_isins.add(key)
+    end
+
+    def rematchable_trade_ids!(from_security)
+      candidates = Trade.where(security_id: from_security.id)
+      # Match execution replay's lock order. Only the locked, checked rows may
+      # enter the bulk update, which otherwise bypasses sync protection.
+      entries = account.entries.where(entryable_type: "Trade", entryable_id: candidates.select(:id))
+        .order(:id).lock.index_by(&:entryable_id)
+      candidates.where(id: entries.keys).order(:id).lock.map do |trade|
+        entry = entries.fetch(trade.id)
+        if entry.protected_from_sync? || entry.reconciled? || entry.locked_attributes.present? || trade.locked_attributes.present?
+          raise Provider::TradeRepublicClient::ProviderUnavailable,
+                "Trade Republic protected trade blocks ISIN rematch for #{from_security.ticker}"
+        end
+        trade.id
+      end
     end
 
     def rematch_holdings_from_isin!(from_security, to_security)

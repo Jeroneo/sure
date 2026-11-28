@@ -39,7 +39,7 @@ fr:
       deletion_in_progress: Suppression en cours
       never_synced: Jamais synchronisé.
       syncing: "Synchronisation en cours"
-      requires_update: "Réauthentification requise"
+      requires_update: "Les sessions Trade Republic expirent généralement au bout d’environ 24 heures. Reconnectez-vous pour importer les nouvelles opérations et les quantités actualisées. Les positions connues peuvent être réévaluées si des cours de marché sont disponibles."
       session_expires_in: "La connexion expire dans %{time} (%{at})."
       error: "Erreur"
       synced: "Synchronisé il y a %{time}. %{summary}."
@@ -51,7 +51,7 @@ fr:
       no_accounts_discovered_description: "Terminez la connexion et lancez une synchronisation pour découvrir votre compte."
       data_quality:
         title: "Qualité des données et détails de synchronisation"
-        repair: "Réparer les données importées"
+        repair: "Réévaluer les positions connues"
         positions:
           one: "%{count} position"
           other: "%{count} positions"
@@ -116,7 +116,7 @@ fr:
     sync:
       errors:
         phone_number_missing: "Le numéro de téléphone Trade Republic est manquant."
-        reauthentication_required: "La session Trade Republic est absente ou expirée. Reconnectez-la depuis Paramètres > Fournisseurs."
+        reauthentication_required: "Trade Republic ne peut pas encore être synchronisé. Terminez la connexion ou reconnectez-vous depuis Paramètres > Fournisseurs."
       status:
         accounts_need_setup:
           one: 1 compte Trade Republic à configurer...
@@ -127,7 +127,14 @@ fr:
         processing_activity: "Traitement des positions et activités..."
         calculating_balances: "Calcul des soldes..."
     repair:
-      scheduled: "La réparation des données Trade Republic a été planifiée."
+      scheduled: "La réévaluation des positions Trade Republic a été mise en file d’attente. Elle n’importe aucune opération du courtier."
+      unavailable: "Aucun compte de positions Trade Republic dédié n’est lié. Aucune réévaluation n’a été mise en file d’attente."
+      scheduling_failed: "Impossible de mettre la réévaluation locale en file d’attente. Réessayez."
+    setup_feedback:
+      valuation_failed: "Le compte est lié, mais ses positions n’ont pas pu être réévaluées localement."
+      local_retry_queued: "Le compte est lié. Une nouvelle tentative de réévaluation locale a été mise en file d’attente ; elle n’importera aucune opération du courtier."
+      broker_sync_not_queued: "Le compte est lié, mais la synchronisation avec le courtier n’a pas pu être mise en file d’attente. Réessayez dans Paramètres > Fournisseurs."
+      crypto_split_blocked: "Le compte crypto n’a pas été lié, car il ne peut pas être séparé du portefeuille Trade Republic déjà lié sans risque."
     select_existing_account:
       balance: Solde
       no_accounts_available: Aucun compte Trade Republic non lié n'est disponible pour l'instant.
@@ -150,8 +157,7 @@ fr:
       already_linked: Ce compte Trade Republic est déjà lié.
       failed: Impossible de lier le compte Trade Republic.
       not_found: "Compte ou configuration Trade Republic introuvable."
-      only_manual_investment: Seuls les comptes d'investissement manuels peuvent être liés à Trade Republic.
-      processing_failed: Le compte a été lié, mais le traitement initial de ses données a échoué. Une synchronisation a été planifiée ; consultez le journal de débogage si le problème persiste.
+      only_manual_investment: Sélectionnez un compte manuel compatible qui n’est lié à aucun autre fournisseur.
       success: "Compte lié avec succès à Trade Republic."
     complete_account_setup:
       none_selected: Aucun compte n'a été sélectionné.

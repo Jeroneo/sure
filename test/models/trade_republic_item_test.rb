@@ -131,6 +131,87 @@ class TradeRepublicItemTest < ActiveSupport::TestCase
     assert_match(/1 linked, 1 need setup/i, item.reload.sync_status_summary)
   end
 
+  test "broker import refuses to retarget a linked legacy provider account by kind" do
+    item = trade_republic_items(:configured_item)
+    provider_account = trade_republic_accounts(:main_account)
+    account = item.family.accounts.create!(name: "Linked portfolio", balance: 7, currency: "EUR", accountable: Investment.new)
+    provider_account.ensure_account_provider!(account)
+    before = [ item.attributes, item.trade_republic_accounts.order(:id).map(&:attributes), provider_account.account_provider.attributes ]
+    provider = mock
+    provider.expects(:sync).returns(Provider::TradeRepublicClient::Result.new(data: {
+      "status" => "ok", "session_txt" => "wrong-session", "account" => { "brokerage_account_id" => "DEUNRELATED" },
+      "cash" => { "amount" => "1.00" }, "positions" => [], "events" => []
+    }))
+    item.stubs(:trade_republic_provider).returns(provider)
+
+    assert_raises(Provider::TradeRepublicClient::Error) { item.import_latest_data }
+    assert_equal before, [ item.reload.attributes, item.trade_republic_accounts.order(:id).map(&:attributes), provider_account.reload.account_provider.attributes ]
+  end
+
+  [ "DE1234", "DEOTHER" ].each do |brokerage_id|
+    test "legacy unlinked import binds retained brokerage identity for #{brokerage_id}" do
+      item = trade_republic_items(:configured_item)
+      portfolio = trade_republic_accounts(:main_account)
+      cached = { "id" => "old-event", "timestamp" => "2026-11-01" }
+      incoming = { "id" => "new-event", "timestamp" => "2026-11-02" }
+      portfolio.update!(raw_timeline_payload: [ cached ])
+      item.update!(brokerage_account_id: nil, newest_event_id: cached["id"],
+        timeline_cursors: { "timelineTransactions" => { "backfill_cursor" => "older" } })
+      before = [ item.attributes, item.trade_republic_accounts.order(:id).map(&:attributes) ]
+      assert_nil portfolio.account_provider
+      provider = mock
+      provider.expects(:sync).returns(Provider::TradeRepublicClient::Result.new(data: {
+        "status" => "ok", "session_txt" => "new-session", "account" => { "brokerage_account_id" => brokerage_id },
+        "cash" => { "amount" => "10.00" }, "positions" => [], "events" => [ incoming ],
+        "newest_event_id" => incoming["id"], "timeline_cursors" => {}
+      }))
+      item.stubs(:trade_republic_provider).returns(provider)
+
+      assert_no_difference "AccountProvider.count" do
+        if brokerage_id == "DE1234"
+          assert item.import_latest_data[:success]
+          assert_equal brokerage_id, item.reload.brokerage_account_id
+          assert_equal "new-session", item.session_blob
+          assert_equal [ cached, incoming ], portfolio.reload.raw_timeline_payload
+        else
+          assert_raises(TradeRepublicItem::AccountIdentityMismatch) { item.import_latest_data }
+          assert_equal before, [ item.reload.attributes, item.trade_republic_accounts.order(:id).map(&:attributes) ]
+        end
+      end
+    end
+  end
+
+  test "a named empty unlinked provider row still binds its brokerage identity" do
+    item = trade_republic_items(:configured_item)
+    item.trade_republic_accounts.destroy_all
+    portfolio = item.trade_republic_accounts.create!(kind: "portfolio", trade_republic_account_id: "DE1234", currency: "EUR")
+    assert_nil portfolio.account_provider
+    assert_empty portfolio.raw_timeline_payload
+    assert_empty portfolio.raw_positions_payload
+    item.with_lock do
+      assert_raises(TradeRepublicItem::AccountIdentityMismatch) { item.check_brokerage_identity!("DEOTHER") }
+      item.check_brokerage_identity!("DE1234")
+    end
+  end
+
+  test "same-brokerage import preserves the linked legacy cash provider ID" do
+    item = trade_republic_items(:configured_item)
+    cash = trade_republic_accounts(:cash_account)
+    account = item.family.accounts.create!(name: "Linked cash", balance: 7, currency: "EUR", accountable: Depository.new)
+    cash.ensure_account_provider!(account)
+    provider = mock
+    provider.expects(:sync).returns(Provider::TradeRepublicClient::Result.new(data: {
+      "status" => "ok", "account" => { "brokerage_account_id" => "DE1234" },
+      "cash" => { "amount" => "10.00", "currency" => "EUR" }, "positions" => [], "events" => []
+    }))
+    item.stubs(:trade_republic_provider).returns(provider)
+
+    assert item.import_latest_data[:success]
+    assert_equal "CASH-DE1234", cash.reload.trade_republic_account_id
+    assert_equal account.id, cash.account_provider.account_id
+    assert_equal 10.to_d, cash.cash_balance
+  end
+
   test "data_quality_summary dedupes portfolio and cash timeline events" do
     item = trade_republic_items(:configured_item)
     item.trade_republic_accounts.destroy_all
@@ -224,12 +305,14 @@ class TradeRepublicItemTest < ActiveSupport::TestCase
     portfolio.ensure_account_provider!(portfolio_sure)
 
     processed_kinds = []
-    fake_processor = Object.new
-    fake_processor.define_singleton_method(:process) { true }
-    TradeRepublicAccount::Processor.stubs(:new).with { |tr_account|
-      processed_kinds << tr_account.kind
-      true
-    }.returns(fake_processor)
+    [ portfolio, cash ].each do |provider_account|
+      processor = stub(position_group: [])
+      processor.expects(:process).with do
+        processed_kinds << provider_account.kind
+        true
+      end.returns(true)
+      TradeRepublicAccount::Processor.expects(:new).with(provider_account).returns(processor)
+    end
 
     item.process_accounts
 

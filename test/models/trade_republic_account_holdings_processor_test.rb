@@ -19,6 +19,10 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
       accountable: Investment.new
     )
     @tr_account.ensure_account_provider!(@account)
+    # These tests exercise immediate imports and historical rematches on mixed wallets.
+    # Dedicated wallets capture membership and publish via the balance materializer.
+    @coinbase_item = CoinbaseItem.create!(family: @family, name: "Secondary provider", api_key: "test-key", api_secret: "test-secret")
+    link_secondary_provider(@account)
     @tr_account.reload
   end
 
@@ -52,6 +56,62 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
   test "position without valid price is skipped rather than guessed" do
     assert_no_difference "@account.holdings.count" do
       import_position(isin: "US0378331005", quantity: "13.439945", price: nil)
+    end
+  end
+
+  test "mixed wallet converts an explicit foreign quote using prior-only quote-date FX" do
+    at = 2.days.ago
+    ExchangeRate.where(from_currency: "USD", to_currency: "EUR").delete_all
+    ExchangeRate.create!(from_currency: "USD", to_currency: "EUR", date: at.to_date, rate: "0.9")
+    ExchangeRate.create!(from_currency: "USD", to_currency: "EUR", date: Date.current, rate: "1.1")
+    position = position_payload(isin: "US0378331005", quantity: "2", price: "100").merge(
+      "price_currency" => "USD", "price_observed_at" => at.iso8601, "price_source" => "ticker")
+    @tr_account.update!(raw_positions_payload: [ position ])
+
+    TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
+
+    holding = @account.holdings.find_by!(external_id: "trade_republic_position_DEHOLD1_US0378331005_#{Date.current}")
+    assert_equal "EUR", holding.currency
+    assert_equal 90.to_d, holding.price
+    assert_equal 180.to_d, holding.amount
+  end
+
+  test "mixed wallet preserves its last holding when explicit quote currency or FX is unavailable" do
+    import_position(isin: "US0378331005", quantity: "2", price: "90")
+    holding = @account.holdings.find_by!(external_id: "trade_republic_position_DEHOLD1_US0378331005_#{Date.current}")
+    ExchangeRate.where(from_currency: "USD", to_currency: "EUR").delete_all
+    [ nil, "USD" ].each do |quote_currency|
+      position = position_payload(isin: "US0378331005", quantity: "3", price: "100").merge(
+        "price_currency" => quote_currency, "price_observed_at" => 1.hour.ago.iso8601, "price_source" => "ticker")
+      @tr_account.update!(raw_positions_payload: [ position ], holdings_snapshot_complete: true)
+      assert_no_changes -> { holding.reload.attributes } do
+        assert_no_difference -> { @account.holdings.count } do
+          TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
+        end
+      end
+    end
+  end
+
+  [ :missing_currency, :negative_price, :zero_price, :missing_time, :future_time, :unknown_source ].each do |scenario|
+    test "mixed wallet preserves all prior holdings and reports #{scenario} as unavailable" do
+      import_position(isin: "US0378331005", quantity: "2", price: "90")
+      import_position(isin: "US5933661043", quantity: "1", price: "10")
+      before = @account.holdings.reorder(:id).map(&:attributes)
+      position = position_payload(isin: "US0378331005", quantity: "3", price: "100")
+      case scenario
+      when :missing_currency then position.delete("price_currency")
+      when :negative_price then position["price"] = "-100"
+      when :zero_price then position["price"] = "0"
+      when :missing_time then position.delete("price_observed_at")
+      when :future_time then position["price_observed_at"] = 1.day.from_now.iso8601
+      when :unknown_source then position["price_source"] = "unknown"
+      end
+      @tr_account.update!(raw_positions_payload: [ position ], holdings_snapshot_complete: true)
+
+      TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
+
+      assert_equal before, @account.holdings.reorder(:id).map(&:attributes)
+      assert DebugLogEntry.where(source: "trade_republic", message: "TradeRepublicAccount::HoldingsProcessor - Quote unavailable").exists?
     end
   end
 
@@ -484,8 +544,10 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
     Security.stubs(:provider_for).returns(Object.new)
     @tr_account.update!(
       current_balance: 425,
+      holdings_snapshot_complete: true,
       raw_positions_payload: [
-        position_payload(isin: "DE000BASF111", quantity: "10", price: "42.50", symbol: "BAS", exchange_slug: "XETR")
+        position_payload(isin: "DE000BASF111", quantity: "10", price: "42.50", symbol: "BAS", exchange_slug: "XETR").merge(
+          "price_currency" => "EUR", "price_source" => "ticker", "price_observed_at" => 1.hour.ago.iso8601)
       ]
     )
 
@@ -561,6 +623,7 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
       name: "Trade Republic Crypto", balance: 0, cash_balance: 0, currency: "EUR", accountable: Crypto.new(subtype: "exchange")
     )
     crypto.ensure_account_provider!(crypto_sure)
+    link_secondary_provider(crypto_sure)
     TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
     TradeRepublicAccount::HoldingsProcessor.new(crypto.reload).process
 
@@ -570,17 +633,17 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
     assert_equal BigDecimal("70"), crypto.account_balance
   end
 
-  test "bonds resolve by ISIN and leave the shared BOND listing" do
+  test "current bonds resolve by ISIN without rematching shared BOND history" do
     Security.stubs(:search_provider).returns([])
     shared = Security.create!(ticker: "BOND", exchange_operating_mic: "XHAM", name: "Mai 2072")
     provider_id = @tr_account.account_provider.id
     # Earlier syncs put both bonds on the shared listing; the French bond
     # overwrote today's Italian snapshot.
-    @account.holdings.create!(
+    historical = @account.holdings.create!(
       security: shared, date: Date.current - 1, qty: 2677.95, price: 84.04, amount: 225054.92, currency: "EUR",
       external_id: "trade_republic_position_DEHOLD1_IT0005377152_#{Date.current - 1}", account_provider_id: provider_id
     )
-    @account.holdings.create!(
+    current = @account.holdings.create!(
       security: shared, date: Date.current, qty: 1000, price: 48.5, amount: 48500, currency: "EUR",
       external_id: "trade_republic_position_DEHOLD1_FR0014001NN8_#{Date.current}", account_provider_id: provider_id
     )
@@ -591,21 +654,23 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
     ])
     TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
 
-    assert_not @account.holdings.exists?(security: shared)
+    assert_equal shared.id, historical.reload.security_id
+    assert_not @account.holdings.exists?(security: shared, date: Date.current)
 
     italy = Security.find_by!(ticker: "IT0005377152")
     assert italy.offline?
     assert_equal "ITALIEN 19/40", italy.name
-    assert_equal [ Date.current - 1, Date.current ], @account.holdings.where(security: italy).order(:date).pluck(:date)
+    assert_equal [ Date.current ], @account.holdings.where(security: italy).pluck(:date)
     assert_equal BigDecimal("2250.5492"), @account.holdings.find_by!(security: italy, date: Date.current).amount
 
     france = Security.find_by!(ticker: "FR0014001NN8")
     holding = @account.holdings.find_by!(security: france)
     assert_equal BigDecimal("485"), holding.amount
     assert_equal france.id, holding.provider_security_id
+    assert_equal current.id, holding.id
   end
 
-  test "bond rematch keeps the bond's own holding and its cost basis on a date collision" do
+  test "a current bond import preserves both old rows on a date collision" do
     shared = Security.create!(ticker: "BOND", exchange_operating_mic: "XHAM", name: "März 2040")
     italy = Security.create!(ticker: "IT0005377152", name: "ITALIEN 19/40", offline: true)
     provider_id = @tr_account.account_provider.id
@@ -623,17 +688,13 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
     @tr_account.update!(raw_positions_payload: [
       bond_position(isin: "IT0005377152", name: "ITALIEN 19/40", quantity: "2677.95", price: "0.8404")
     ])
-    assert_difference -> { DebugLogEntry.where(message: "Bond rematch collision kept the bond's own holding market values").count }, 1 do
-      TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
-    end
+    prior = [ own.attributes, stale.attributes ]
+    TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
 
-    assert_not Holding.exists?(stale.id)
-    own.reload
-    assert_equal BigDecimal("2250.55"), own.amount
-    assert_equal BigDecimal("0.9271"), own.cost_basis
-    assert own.cost_basis_locked?
-    assert_equal stale.external_id, own.external_id
-    assert_nil own.provider_security_id
+    assert_equal prior, [ own.reload.attributes, stale.reload.attributes ]
+    assert_equal BigDecimal("0.9271"), stale.cost_basis
+    assert stale.cost_basis_locked?
+    assert_equal BigDecimal("2250.5492"), @account.holdings.find_by!(security: italy, date: Date.current).amount
   end
 
   test "positions on the legacy BOND listing resolve by ISIN" do
@@ -663,8 +724,10 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
     Security.expects(:search_provider).never
     @tr_account.update!(
       current_balance: 2250.55,
+      holdings_snapshot_complete: true,
       raw_positions_payload: [
-        position_payload(isin: "IT0005377152", quantity: "2677.95", price: "0.8404", symbol: "BOND", exchange_slug: "LSX")
+        position_payload(isin: "IT0005377152", quantity: "2677.95", price: "0.8404", symbol: "BOND", exchange_slug: "LSX").merge(
+          "price_currency" => "EUR", "price_source" => "ticker", "price_observed_at" => 1.hour.ago.iso8601)
       ],
       raw_timeline_payload: [
         {
@@ -719,11 +782,12 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
     assert_equal shared, holding.reload.security
   end
 
-  test "removes holdings calculated on the shared BOND listing" do
+  test "never purges holdings on the shared BOND listing" do
     Security.stubs(:search_provider).returns([])
     shared = Security.create!(ticker: "BOND", exchange_operating_mic: "XHAM", name: "März 2040")
     calculated = @account.holdings.create!(
-      security: shared, date: Date.current - 30, qty: 2677.95, price: 84.04, amount: 225054.92, currency: "EUR"
+      security: shared, date: Date.current - 30, qty: 2677.95, price: 84.04, amount: 225054.92, currency: "EUR",
+      cost_basis: 0.9271, cost_basis_source: "manual", cost_basis_locked: true
     )
     locked = @account.holdings.create!(
       security: shared, date: Date.current - 31, qty: 2677.95, price: 84.04, amount: 225054.92, currency: "EUR",
@@ -744,12 +808,10 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
       date: Date.current - 30, qty: 1, price: 1, amount: 1, currency: "EUR"
     )
 
-    # A sold bond is no longer a position; its calculated rows go as well.
-    assert_difference -> { DebugLogEntry.where(provider_key: "trade_republic").count }, 1 do
-      import_position(isin: "IE00B5BMR087", quantity: "2", price: "511.96")
-    end
+    prior = calculated.attributes
+    import_position(isin: "IE00B5BMR087", quantity: "2", price: "511.96")
 
-    assert_not Holding.exists?(calculated.id)
+    assert_equal prior, calculated.reload.attributes
     assert Holding.exists?(locked.id)
     assert Holding.exists?(other.id)
     assert Holding.exists?(share.id)
@@ -777,6 +839,11 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
 
   private
 
+    def link_secondary_provider(account)
+      provider = @coinbase_item.coinbase_accounts.create!(name: account.name, currency: account.currency)
+      account.account_providers.create!(provider: provider)
+    end
+
     def import_position(isin:, quantity:, price:, average_cost: nil, symbol: nil, exchange_slug: nil)
       @tr_account.update!(raw_positions_payload: [
         position_payload(isin:, quantity:, price:, average_cost:, symbol:, exchange_slug:)
@@ -791,7 +858,10 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
         "category" => "interest_products",
         "instrument_type" => "bond",
         "quantity" => quantity,
-        "price" => price
+        "price" => price,
+        "price_currency" => "EUR",
+        "price_observed_at" => 1.hour.ago.iso8601,
+        "price_source" => "ticker"
       }
     end
 
@@ -801,6 +871,9 @@ class TradeRepublicAccountHoldingsProcessorTest < ActiveSupport::TestCase
         "name" => "Test Security",
         "quantity" => quantity,
         "price" => price,
+        "price_currency" => "EUR",
+        "price_observed_at" => 1.hour.ago.iso8601,
+        "price_source" => "ticker",
         "average_cost" => average_cost,
         "symbol" => symbol,
         "exchange_slug" => exchange_slug

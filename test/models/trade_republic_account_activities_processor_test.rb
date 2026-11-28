@@ -33,9 +33,11 @@ class TradeRepublicAccountActivitiesProcessorTest < ActiveSupport::TestCase
   end
 
   test "crypto trades resolve to the same crypto security as crypto holdings" do
+    link_legacy_holdings_provider
     Setting.stubs(:enabled_securities_providers).returns(%w[twelve_data binance_public])
     @tr_account.update!(raw_positions_payload: [
-      { "isin" => "XF000BTC0017", "name" => "Bitcoin", "category" => "crypto_wallet", "quantity" => "0.000134", "price" => "72688.64" }
+      { "isin" => "XF000BTC0017", "name" => "Bitcoin", "category" => "crypto_wallet", "quantity" => "0.000134", "price" => "72688.64",
+        "price_currency" => "EUR", "price_observed_at" => 1.hour.ago.iso8601, "price_source" => "ticker" }
     ])
     TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
 
@@ -1895,6 +1897,7 @@ class TradeRepublicAccountActivitiesProcessorTest < ActiveSupport::TestCase
   end
 
   test "bond purchase books nominal and percent-of-par price on the bond's own security" do
+    link_legacy_holdings_provider
     @tr_account.update!(raw_positions_payload: [
       {
         "isin" => "IT0005377152",
@@ -1902,7 +1905,10 @@ class TradeRepublicAccountActivitiesProcessorTest < ActiveSupport::TestCase
         "category" => "interest_products",
         "instrument_type" => "bond",
         "quantity" => "2677.95",
-        "price" => "0.8404"
+        "price" => "0.8404",
+        "price_currency" => "EUR",
+        "price_observed_at" => 1.hour.ago.iso8601,
+        "price_source" => "ticker"
       }
     ])
     TradeRepublicAccount::HoldingsProcessor.new(@tr_account.reload).process
@@ -1983,6 +1989,11 @@ class TradeRepublicAccountActivitiesProcessorTest < ActiveSupport::TestCase
   end
 
   private
+
+    def link_legacy_holdings_provider
+      # A mixed wallet imports holdings immediately instead of capturing for later publication.
+      @account.account_providers.create!(provider: plaid_accounts(:one))
+    end
 
     def create_linked_crypto_account!
       crypto_provider = @item.trade_republic_accounts.create!(

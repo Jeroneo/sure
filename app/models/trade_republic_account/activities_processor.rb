@@ -27,6 +27,14 @@ class TradeRepublicAccount::ActivitiesProcessor
   # Keeps the diagnostics entry small for accounts with a long backlog.
   MAX_LOGGED_INCOMPLETE_EXECUTIONS = 50
 
+  # A date or an unqualified local clock is not execution-time evidence.
+  def self.execution_time(value)
+    return unless value.is_a?(String) && value.match?(/\A\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)\z/)
+    DateTime.iso8601(value).to_time.utc
+  rescue ArgumentError
+    nil
+  end
+
   def initialize(trade_republic_account, exchange_securities: {})
     @trade_republic_account = trade_republic_account
     @exchange_securities = exchange_securities
@@ -37,6 +45,10 @@ class TradeRepublicAccount::ActivitiesProcessor
 
     trade_count = 0
     transaction_count = 0
+    cash_event_ids = Array(@trade_republic_account.raw_timeline_payload).filter_map do |raw|
+      (raw["id"] || raw[:id]).presence if raw.is_a?(Hash)
+    end.to_set if @trade_republic_account.cash?
+    booked_cash_ids = []
 
     # Also before the events: a trade that moved to the Crypto account has to
     # lose its portfolio counterpart before its settlement can link to a new
@@ -61,18 +73,26 @@ class TradeRepublicAccount::ActivitiesProcessor
 
       case process_event(event)
       when :trade then trade_count += 1
-      when :transaction then transaction_count += 1
+      when :transaction
+        transaction_count += 1
+        booked_cash_ids << "trade_republic_event_#{event[:id]}" if cash_event_ids&.include?(event[:id])
       end
     end
 
-    reconcile_split_portfolio_transactions!
     reconcile_moved_crypto_trades!
     reconcile_stale_broker_funded_cash_transactions!
     reconcile_non_importable_entries!
     reconcile_settlement_counterparts!
+    reconcile_split_portfolio_transactions!(booked_cash_ids) if booked_cash_ids.any?
     capture_incomplete_executions
 
     { trades: trade_count, transactions: transaction_count }
+  end
+
+  # Local valuation only appends missing executions, never replays cash
+  # reconciliation or overwrites an existing Trade.
+  def import_pending_trade!(event:, **trade)
+    persist_order_trade!(event, event.fetch(:detail), **trade)
   end
 
   private
@@ -220,17 +240,10 @@ class TradeRepublicAccount::ActivitiesProcessor
       when CATEGORY_DIVIDEND
         import_labeled_cash_movement(event, detail, external_id, date, "dividend", sign: -1)
       end
+    rescue Provider::TradeRepublicClient::Error
+      raise
     rescue => e
-      DebugLogEntry.capture(
-        category: "sync",
-        level: "error",
-        message: "TradeRepublicAccount::ActivitiesProcessor - Failed to process event #{event[:id]}: #{e.message}",
-        source: "trade_republic",
-        family: @trade_republic_account.trade_republic_item.family,
-        provider_key: "trade_republic",
-        metadata: { event_id: event[:id], category: event[:category] }
-      )
-      nil
+      raise Provider::TradeRepublicClient::ProviderUnavailable, "Trade Republic event #{event[:id]} failed: #{e.message}"
     end
 
     # Trade Republic pays for Saveback, stock bonuses and Private Markets bonus
@@ -349,7 +362,7 @@ class TradeRepublicAccount::ActivitiesProcessor
         price ||= amount.abs / signed_quantity.abs
       end
 
-      entry = import_adapter.import_trade(
+      persist_order_trade!(event, detail,
         external_id:    external_id,
         security:       security,
         quantity:       signed_quantity,
@@ -366,25 +379,87 @@ class TradeRepublicAccount::ActivitiesProcessor
         source:         "trade_republic",
         activity_label: is_buy ? "Buy" : "Sell"
       )
-
-      trade_metadata = {
-        trade_republic: {
-          event_id: event[:id],
-          event_type: event[:eventType],
-          isin: isin,
-          fees: detail[:fees],
-          taxes: detail[:taxes],
-          provider_name: detail[:name]
-        }.compact
-      }
-
-      if entry&.entryable.is_a?(Trade) && trade_metadata[:trade_republic].present?
-        existing = entry.entryable.extra || {}
-        merged = existing.deep_merge(trade_metadata.deep_stringify_keys)
-        entry.entryable.update!(extra: merged) if merged != existing
-      end
-
       true
+    end
+
+    def persist_order_trade!(event, detail, **trade)
+      Entry.transaction do
+        existing_entry = account.entries.lock.find_by(source: trade.fetch(:source), external_id: trade.fetch(:external_id), entryable_type: "Trade")
+        native_trade = existing_entry&.entryable
+        native_trade&.lock!
+        retained = native_trade&.extra&.fetch("trade_republic", {}) || {}
+        timestamp = event[:timestamp]
+        executed_at = self.class.execution_time(timestamp)
+        validate_retained_execution_time!(event, trade.fetch(:date), executed_at, retained["executed_at"])
+
+        if existing_entry && protected_execution?(existing_entry, native_trade)
+          verify_protected_execution!(existing_entry, native_trade, trade, retained, event, detail)
+          next existing_entry
+        end
+
+        entry = import_adapter.import_trade(**trade)
+        unless entry&.entryable.is_a?(Trade) && entry.persisted?
+          raise Provider::TradeRepublicClient::ProviderUnavailable, "Trade Republic execution #{event[:id]} was not written"
+        end
+        metadata = {
+          "event_id" => event[:id],
+          "event_type" => event[:eventType],
+          # Preserve source precision; do not backfill legacy ledger rows.
+          "executed_at" => (timestamp if existing_entry.nil? && executed_at && executed_at.in_time_zone.to_date == trade.fetch(:date)),
+          "isin" => detail[:isin].to_s,
+          "fees" => detail[:fees],
+          "taxes" => detail[:taxes],
+          "provider_name" => detail[:name]
+        }.compact
+        existing = entry.entryable.extra || {}
+        merged = existing.deep_merge("trade_republic" => metadata)
+        entry.entryable.update!(extra: merged) if merged != existing
+        entry
+      end
+    rescue Provider::TradeRepublicClient::Error
+      raise
+    rescue => e
+      raise Provider::TradeRepublicClient::ProviderUnavailable, "Trade Republic execution #{event[:id]} failed: #{e.message}"
+    end
+
+    def validate_retained_execution_time!(event, date, executed_at, retained)
+      return if retained.nil?
+
+      retained_time = self.class.execution_time(retained)
+      if !retained_time || retained_time.in_time_zone.to_date != date || (executed_at && executed_at != retained_time)
+        raise Provider::TradeRepublicClient::MalformedResponse, "Conflicting Trade Republic execution time for #{event[:id]}"
+      end
+    end
+
+    def protected_execution?(entry, trade)
+      entry.protected_from_sync? || entry.reconciled? || entry.locked_attributes.present? || trade.locked_attributes.present?
+    end
+
+    def verify_protected_execution!(entry, trade, incoming, retained, event, detail)
+      # Replay uses the persisted economics, not the incoming order arguments.
+      # Name, notes, labels and presentational metadata need not agree, but a
+      # different economic execution cannot be published against this row.
+      entry_terms = incoming.slice(:date, :currency, :amount)
+      trade_terms = incoming.slice(:currency, :price, :fee).compact.merge(qty: incoming.fetch(:quantity), security_id: incoming.fetch(:security).id)
+      same_identity = (retained["event_id"].blank? || retained["event_id"] == event[:id]) &&
+        (retained["isin"].blank? || retained["isin"] == detail[:isin].to_s)
+      same_costs = %w[fees taxes].all? { |key| matching_retained_cost?(retained[key], detail[key]) }
+      return if same_identity && same_costs && matching_native_terms?(entry, entry_terms) && matching_native_terms?(trade, trade_terms)
+
+      raise Provider::TradeRepublicClient::MalformedResponse, "Conflicting Trade Republic protected execution for #{event[:id]}"
+    end
+
+    def matching_retained_cost?(before, after)
+      return true if before.nil? || after.nil? || before == after
+
+      retained_cost = parse_decimal(before)
+      retained_cost&.finite? && retained_cost.abs == parse_decimal(after)&.abs
+    end
+
+    def matching_native_terms?(record, terms)
+      terms.all? do |name, value|
+        record[name] == record.class.type_for_attribute(name.to_s).cast(value)
+      end
     end
 
     # The cash leg of an order. The detail total ("Total" / "Summe") is what
@@ -669,21 +744,32 @@ class TradeRepublicAccount::ActivitiesProcessor
       end
     end
 
-    def reconcile_split_portfolio_transactions!
-      return unless @trade_republic_account.portfolio? && linked_cash_account_present?
-      cash_account = @trade_republic_account.trade_republic_item.trade_republic_accounts.find_by(kind: "cash")
-      return unless cash_account
+    def reconcile_split_portfolio_transactions!(booked_cash_ids)
+      portfolio_wallet = @trade_republic_account.sibling("portfolio")&.usable_account
+      return unless portfolio_wallet && portfolio_wallet.id != account.id
 
-      cash_event_ids = Array(cash_account.raw_timeline_payload).filter_map do |event|
-        event["id"].presence if event.is_a?(Hash)
-      end
-      return if cash_event_ids.empty?
+      cash_entries = account.entries.where(source: "trade_republic", entryable_type: "Transaction",
+        external_id: booked_cash_ids).includes(:entryable).index_by(&:external_id)
+      return if cash_entries.empty?
 
-      stale_entries = account.entries
+      removed_count = 0
+      portfolio_wallet.entries
         .where(source: "trade_republic", entryable_type: "Transaction")
-        .where(external_id: cash_event_ids.map { |event_id| "trade_republic_event_#{event_id}" })
-      removed_count = stale_entries.count
-      stale_entries.destroy_all if removed_count.positive?
+        .where(external_id: cash_entries.keys).find_each do |entry|
+          # Entry#transaction is its delegated Transaction, so with_lock
+          # would silently skip the block. Match the split editor's lock order.
+          Entry.transaction do
+            entry.transaction.lock!
+            entry.lock!
+            next if entry.protected_from_sync? || entry.locked_field_names.any? || entry.split_parent? || entry.split_child? || entry.reconciled?
+            replacement = cash_entries.fetch(entry.external_id)
+            next if replacement.excluded? || replacement.transaction.pending?
+            next unless entry.amount == replacement.amount && entry.currency == replacement.currency && entry.date == replacement.date
+
+            entry.destroy!
+            removed_count += 1
+          end
+        end
       return unless removed_count.positive?
 
       DebugLogEntry.capture(
@@ -693,7 +779,7 @@ class TradeRepublicAccount::ActivitiesProcessor
         source: "trade_republic",
         family: @trade_republic_account.trade_republic_item.family,
         provider_key: "trade_republic",
-        account: account,
+        account: portfolio_wallet,
         metadata: { trade_republic_account_id: @trade_republic_account.id, removed_count: removed_count }
       )
     end

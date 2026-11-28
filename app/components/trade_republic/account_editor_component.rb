@@ -31,10 +31,20 @@ class TradeRepublic::AccountEditorComponent < ApplicationComponent
   end
 
   def qr_login_active?(item)
-    item == @qr_login_auto_poll_item || item.login_stage == "qr_pending"
+    return submitted_qr_challenge?(item) if item == @qr_login_auto_poll_item
+
+    item.login_stage == "qr_pending"
   end
 
   def qr_code_svg_for(item)
-    @qr_code_svg if item == @qr_login_auto_poll_item
+    # The panel queries fresh rows; do not pair the submitted QR image with
+    # the reference for a challenge started concurrently in another tab.
+    @qr_code_svg if submitted_qr_challenge?(item)
   end
+
+  private
+
+    def submitted_qr_challenge?(item)
+      item == @qr_login_auto_poll_item && item.qr_challenge_ref.present? && item.qr_challenge_ref == @qr_login_auto_poll_item.qr_challenge_ref
+    end
 end
