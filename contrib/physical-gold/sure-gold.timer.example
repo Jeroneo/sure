@@ -1,0 +1,11 @@
+[Unit]
+Description=Optional physical gold valuation timer
+
+[Timer]
+OnCalendar=<UTC-CALENDAR-EXPRESSION>
+Persistent=true
+AccuracySec=1min
+Unit=<SERVICE-UNIT-NAME>
+
+[Install]
+WantedBy=timers.target

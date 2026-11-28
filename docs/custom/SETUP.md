@@ -44,4 +44,4 @@ Some tests require browser tooling, network access or specific services; inspect
 
 ## Optional gold
 
-A gold updater is an external adapter and is not yet ported to this fork. A normal image build neither installs nor schedules it. Integrate, test and operate any such adapter separately; verify its quantity assumptions and drain its scheduler before changing its account, quantity or performing a restore/upgrade. Keep purchase cost, current spot and historical reference prices distinct.
+The [optional gold adapter](../../contrib/physical-gold/README.md) includes reusable source, synthetic tests and placeholder-only configuration/units. A normal image build neither installs nor schedules it. Integrate, test and operate it separately; verify its fixed-quantity assumptions and drain its scheduler before changing its account, quantity or performing a restore/upgrade. Preserve any existing installation's lock and marker compatibility. Keep purchase cost, current spot and historical reference prices distinct.

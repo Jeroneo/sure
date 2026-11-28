@@ -1,0 +1,23 @@
+[Unit]
+Description=Optional physical gold valuation
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=<SERVICE-USER>
+WorkingDirectory=<INTEGRATION-DIRECTORY>
+ExecStart=/usr/bin/python3 <INTEGRATION-DIRECTORY>/gold_tracker.py --config <PRIVATE-CONFIG-PATH> --state-dir <PRIVATE-STATE-DIRECTORY> --container <RAILS-CONTAINER> --docker <DOCKER-EXECUTABLE>
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+TimeoutStartSec=200
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=<PRIVATE-STATE-DIRECTORY>

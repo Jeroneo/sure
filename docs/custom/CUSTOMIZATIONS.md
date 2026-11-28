@@ -25,4 +25,4 @@ Yahoo uses a truthful Sure client identity, query2, no retries and instance paci
 
 External one-off financial-operation dispatchers and deployment-specific custody are not part of this fork's application feature set. Installing the application does not execute a separate historical import or repair. Validate those operations independently on their exact inputs and implementation.
 
-The optional gold updater is a separate external adapter, not yet ported into this fork. It must never be assumed present or enabled by a normal application build. See [setup](SETUP.md) and [upgrading](UPGRADING.md).
+The optional gold updater is included as a separate external adapter under [contrib/physical-gold](../../contrib/physical-gold/README.md), with placeholder-only configuration and synthetic tests. Inclusion does not install or enable it. See [setup](SETUP.md) and [upgrading](UPGRADING.md).

@@ -1,0 +1,10 @@
+{
+  "family_id": "<FAMILY_UUID>",
+  "owner_id": "<OWNER_UUID>",
+  "account_id": "<ACCOUNT_UUID>",
+  "marker": "<UNIQUE-MARKER>",
+  "lock_name": "<EXISTING-OR-NEW-ADVISORY-LOCK-IDENTITY>",
+  "name": "<ACCOUNT-NAME>",
+  "purchase_date": "<YYYY-MM-DD>",
+  "cost": "<ACTUAL-EUR-COST-DECIMAL>"
+}
