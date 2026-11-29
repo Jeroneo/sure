@@ -10,7 +10,7 @@ This fork starts from Sure `v0.7.6-hotfix.1`, upstream commit `4b549c6e72c98d763
 - Preserve manual valuation and ownership boundaries. Bind closed history and gain displays to activity/publication lineage; withhold stale gains after changed source facts until the current processor and history publication establish a coherent generation.
 - Serialize or reject stale links, relinks, unlinks, remapping and concurrent publication; preserve unrelated accounts and concurrent manual-basis edits.
 
-Governed Coinbase accounts require explicit source-cohort admission and, where applicable, a verified forward-basis migration. Wallet discovery alone does not grant publication authority. For an existing installation, qualify against its actual current holdings and source generation before enabling ordinary refresh; never erase a holding or overwrite a current mark to fit an older migration. Deployment-specific data migration tools and private account inputs are not included in this fork.
+Governed Coinbase accounts require explicit source-cohort admission and, where applicable, a verified forward-basis migration. Wallet discovery alone does not grant publication authority. For an existing installation, qualify against its actual current holdings and source generation before enabling ordinary refresh; never erase a holding or overwrite a current mark to fit an older migration. Deployment-specific data migration tools and private account inputs are not included in this fork. [Fee evidence, staking economics and existing-wallet initialization](COINBASE.md) describe the native contracts and verification path.
 
 ## Trade Republic
 

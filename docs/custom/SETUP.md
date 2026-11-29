@@ -14,7 +14,7 @@ bin/dev
 
 `bin/setup` changes the local development database; use only an isolated target and inspect the script first. Configure provider integrations using the upstream guide. Trade Republic authentication expires normally and requires manual reauthentication; do not persist a PIN or configure unattended re-login. The expiry-triggered sync job is removed; normal short-lived session-cookie refresh is unchanged.
 
-Governed Coinbase publication requires explicit source-cohort admission and, where necessary, a verified forward-basis migration. Discovery is not automatic authority to publish. Validate legacy records against the installation's current holdings before enabling refresh; deployment-specific repair tools/private inputs are not shipped here. See [customizations](CUSTOMIZATIONS.md).
+Governed Coinbase publication requires explicit source-cohort admission and, where necessary, a verified forward-basis migration. Discovery is not automatic authority to publish. Validate legacy records against the installation's current holdings before enabling refresh; deployment-specific repair tools/private inputs are not shipped here. See [Coinbase initialization and economics](COINBASE.md) and [customizations](CUSTOMIZATIONS.md). After initialization, verify an ordinary API/current-position refresh with unchanged source-entry IDs, not just a successful one-off import.
 
 ## Normal image build
 
