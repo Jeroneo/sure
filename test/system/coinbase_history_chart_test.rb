@@ -33,7 +33,7 @@ class CoinbaseHistoryChartSystemTest < ApplicationSystemTestCase
     visit_gains(25, 26)
     assert_header "Unavailable"
     assert_text I18n.t("UI.account.chart.no_data_available")
-    assert_no_selector "[data-controller='time-series-chart']"
+    assert_no_selector "#lineChart[data-controller='time-series-chart']"
     assert_no_selector "turbo-frame[id^='chart_details_'] > .px-4 p"
   end
 

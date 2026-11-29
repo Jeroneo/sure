@@ -512,6 +512,7 @@ export default class extends Controller {
       .attr("x2", this._d3XScale(datum.date))
       .attr("y2", this._d3ContainerHeight)
       .attr("stroke", "currentColor")
+      .attr("pointer-events", "none")
       .attr("stroke-dasharray", "4, 4");
 
     // Big circle
