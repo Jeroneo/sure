@@ -196,10 +196,6 @@ class UI::Account::Chart < ApplicationComponent
     series.values.any? { |point| !point.value.nil? }
   end
 
-  def gains_date_frame?
-    view == "gains" && series.values.many? && !series_has_values?
-  end
-
   # Current total unrealized gains, taken from the series so the main indicator
   # always matches the last point of the chart (there is no stored gains column).
   def gains_money

@@ -84,10 +84,11 @@ class UI::Account::ChartTest < ViewComponent::TestCase
 
     assert_selector "p.text-3xl", exact_text: "Unavailable"
     assert_text I18n.t("UI.account.chart.no_data_available")
-    assert_selector "#lineChart[data-controller='time-series-chart'][data-time-series-chart-selectable-value='true']"
-    assert_equal [ Date.yesterday.iso8601, Date.current.iso8601 ], gains_payload.fetch("values").pluck("date")
-    assert_equal [ nil, nil ], gain_amounts
-    assert_nil gains_payload.fetch("trend")
+    assert_no_selector "[data-controller='time-series-chart']"
+    component = UI::Account::Chart.new(account: wallet, view: "gains", period: period)
+    assert_equal [ Date.yesterday, Date.current ], component.series.values.map(&:date)
+    assert_equal [ nil, nil ], component.series.values.map(&:value)
+    assert_nil component.series.trend
   end
 
   # A loan with a schedule takes the loan balance chart; every other

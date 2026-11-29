@@ -92,13 +92,7 @@ export default class extends Controller {
       return;
     }
 
-    // A date range and available values are independent. Keep the time domain
-    // selectable without drawing value geometry or a fake singleton dot.
     if (this._normalDataPoints.length && !this._normalDataPoints.some(this._hasDatumValue)) {
-      if (this._normalDataPoints.length > 1) {
-        if (this.useLabelsValue) this._drawXAxisLabels();
-        if (this.selectableValue) this._drawDragSelectOverlay(false);
-      }
       return;
     }
 
@@ -354,7 +348,7 @@ export default class extends Controller {
     this._bindTooltipHandlers(rect);
   }
 
-  _drawDragSelectOverlay(withHover = true) {
+  _drawDragSelectOverlay() {
     const brush = d3
       .brushX()
       .extent([
@@ -367,10 +361,8 @@ export default class extends Controller {
       // charts. Drag-select is a mouse-only affordance for now, so opt out of
       // touch handling and leave scrolling/panning untouched on mobile.
       .touchable(false)
+      .on("start brush", (event) => this._handleDragSelectMove(event))
       .on("end", (event) => this._handleDragSelectEnd(event));
-    if (withHover) {
-      brush.on("start brush", (event) => this._handleDragSelectMove(event));
-    }
 
     const brushGroup = this._d3Group
       .append("g")
@@ -386,7 +378,7 @@ export default class extends Controller {
 
     // Idle hovering (before any mousedown) still goes through the overlay's
     // own mousemove — only an in-progress drag needs the brush events above.
-    if (withHover && this.useTooltipValue) {
+    if (this.useTooltipValue) {
       this._bindTooltipHandlers(brushGroup.select(".overlay"));
     }
 
@@ -479,7 +471,14 @@ export default class extends Controller {
 
         this._renderTooltipAt(datum, event.pageX, event.pageY);
       })
-      .on("mouseout", () => this._hideTooltip());
+      .on("mouseout", (event) => {
+        const hoveringOnGuideline =
+          event.toElement?.classList.contains("guideline");
+
+        if (!hoveringOnGuideline) {
+          this._hideTooltip();
+        }
+      });
   }
 
   _renderTooltipAt(datum, pageX, pageY) {
@@ -504,7 +503,7 @@ export default class extends Controller {
     this._d3Group.selectAll(".data-point-circle").remove();
     this._d3Group.selectAll(".guideline").remove();
 
-    // Decorative only: it sits above the brush and must not intercept a drag.
+    // Guideline
     this._d3Group
       .append("line")
       .attr("class", "guideline text-subdued")
@@ -513,7 +512,6 @@ export default class extends Controller {
       .attr("x2", this._d3XScale(datum.date))
       .attr("y2", this._d3ContainerHeight)
       .attr("stroke", "currentColor")
-      .attr("pointer-events", "none")
       .attr("stroke-dasharray", "4, 4");
 
     // Big circle

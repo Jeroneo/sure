@@ -33,10 +33,7 @@ class CoinbaseHistoryChartSystemTest < ApplicationSystemTestCase
     visit_gains(25, 26)
     assert_header "Unavailable"
     assert_text I18n.t("UI.account.chart.no_data_available")
-    assert_selector "#lineChart svg .tick text", exact_text: "Nov 25, 2026"
-    assert_selector "#lineChart svg .tick text", exact_text: "Nov 26, 2026"
-    assert_selector "#lineChart .drag-select-brush .overlay", visible: :all
-    assert_no_selector "#lineChart svg path, #lineChart svg circle, #lineChart .chart-tooltip", visible: :all
+    assert_no_selector "[data-controller='time-series-chart']"
     assert_no_selector "turbo-frame[id^='chart_details_'] > .px-4 p"
   end
 
@@ -74,27 +71,22 @@ class CoinbaseHistoryChartSystemTest < ApplicationSystemTestCase
     assert_header "Unavailable"
   end
 
-  test "an entirely unavailable gains window still supports real date-range selection" do
-    visit_gains(25, 27)
-    assert_header "Unavailable"
-    assert_text I18n.t("UI.account.chart.no_data_available")
-    assert_selector "#lineChart svg .tick text", exact_text: "Nov 25, 2026"
-    assert_selector "#lineChart svg .tick text", exact_text: "Nov 27, 2026"
-    assert_no_selector "#lineChart svg path, #lineChart svg circle, #lineChart .chart-tooltip", visible: :all
-
+  test "the upstream balance tooltip follows the pointer before and after page scrolling" do
+    visit account_path(@wallet, chart_view: "balance", start_date: day(20), end_date: day(25))
     overlay = find("#lineChart .drag-select-brush .overlay", visible: :all)
     browser = page.driver.browser
-    browser.action.move_to(overlay.native).click_and_hold.perform
-    assert_no_selector "#lineChart .chart-tooltip, #lineChart .guideline", visible: :all
-    browser.action.move_by((overlay.native.rect.width / 2.0 - 20).round, 0).perform
-    assert_selector "#lineChart .drag-select-brush .selection", visible: true
-    assert_no_selector "#lineChart .chart-tooltip, #lineChart .guideline, #lineChart svg circle", visible: :all
-    browser.action.release.perform
-
-    assert_current_path account_path(@wallet, chart_view: "gains", start_date: day(26), end_date: day(27))
-    assert_header "Unavailable"
-    assert_selector "#lineChart svg .tick text", exact_text: "Nov 26, 2026"
-    assert_selector "#lineChart .drag-select-brush .overlay", visible: :all
+    page.execute_script(<<~JS)
+      document.body.style.minHeight = "2000px";
+      document.addEventListener("mousemove", event => {
+        window.chartPointer = [event.clientX, event.clientY];
+      });
+    JS
+    browser.action.move_to(overlay.native, -(overlay.native.rect.width / 4).round, 0).perform
+    assert_tooltip_near_pointer
+    page.execute_script("window.scrollBy(0, 120)")
+    assert_operator page.evaluate_script("window.scrollY"), :>, 0
+    browser.action.move_to(overlay.native, -(overlay.native.rect.width / 4).round + 20, 0).perform
+    assert_tooltip_near_pointer
   end
 
   def after_teardown
@@ -104,6 +96,19 @@ class CoinbaseHistoryChartSystemTest < ApplicationSystemTestCase
   end
 
   private
+    def assert_tooltip_near_pointer
+      assert_selector "#lineChart .chart-tooltip[style*='opacity: 1']"
+      Selenium::WebDriver::Wait.new(timeout: 3).until do
+        page.evaluate_script(<<~JS)
+          (() => {
+            const box = document.querySelector("#lineChart .chart-tooltip").getBoundingClientRect();
+            const [x, y] = window.chartPointer;
+            return Math.abs(box.left - x - 10) < 2 && Math.abs(box.top - y + 10) < 2;
+          })()
+        JS
+      end
+    end
+
     def day(number)
       Date.new(2026, 11, number)
     end

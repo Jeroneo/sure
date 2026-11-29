@@ -99,18 +99,16 @@
           balance, so it is privacy-sensitive like every other balance here. %>
       <p class="sr-only privacy-sensitive"><%= loan_chart[:aria_description] %></p>
     <% else %>
-      <% has_values = series_has_values? %>
-      <div class="relative h-64 pb-4">
-        <% if has_values || gains_date_frame? %>
+      <div class="h-64 pb-4">
+        <% if series_has_values? %>
           <div
             id="lineChart"
             class="w-full h-full privacy-sensitive"
             data-controller="time-series-chart"
             data-time-series-chart-selectable-value="true"
             data-time-series-chart-data-value="<%= series.to_json %>"></div>
-        <% end %>
-        <% unless has_values %>
-          <div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+        <% else %>
+          <div class="w-full h-full flex items-center justify-center">
             <p class="text-secondary text-sm"><%= t("UI.account.chart.no_data_available") %></p>
           </div>
         <% end %>

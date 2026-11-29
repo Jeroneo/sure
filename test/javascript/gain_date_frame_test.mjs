@@ -30,7 +30,7 @@ function chart(dates) {
   return controller;
 }
 
-test("all-null gains draw only a date axis and brush and snap to their original dates", () => {
+test("all-null gains mount no custom date axis or brush", () => {
   const controller = chart(["2026-11-24", "2026-11-25", "2026-11-27"]);
   const calls = [];
   controller._drawXAxisLabels = () => calls.push("dates");
@@ -39,13 +39,7 @@ test("all-null gains draw only a date axis and brush and snap to their original 
     controller[draw] = () => assert.fail(`${draw} would imply there is a value`);
   }
   controller._draw();
-  assert.deepEqual(calls, ["dates", "brush"]);
-  controller._hideTooltip = () => {};
-  controller._navigateToDateRange = (...dates) => {
-    calls.push(dates);
-  };
-  controller._handleDragSelectEnd({ selection: [130, 390] });
-  assert.deepEqual(calls[2], [new Date(2026, 10, 25), new Date(2026, 10, 27)]);
+  assert.deepEqual(calls, []);
 });
 
 test("empty dates keep the ordinary empty state; one unavailable point draws no singleton dot", () => {

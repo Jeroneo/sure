@@ -27,6 +27,12 @@ const zero = { amount: "0.0", formatted: "€0.00" };
 const gain = { amount: "30.0", formatted: "€30.00" };
 const change = { current: gain, previous: zero, value: gain, percent: null, color: "var(--color-success)" };
 
+test("account chart retains the upstream containing block for page-coordinate tooltips", () => {
+  const template = readFileSync(new URL("app/components/UI/account/chart.html.erb", root), "utf8");
+  assert.match(template, /<div class="h-64 pb-4">/);
+  assert.doesNotMatch(template, /class="relative h-64 pb-4"/);
+});
+
 function chart(values, trend = null) {
   const controller = new Chart();
   controller.dataValue = { trend, values: values.map(([value, pointTrend], i) => ({

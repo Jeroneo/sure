@@ -9,18 +9,14 @@ class UI::Account::GainDateFrameTest < ViewComponent::TestCase
     @period = Period.custom(start_date: @first, end_date: @last)
   end
 
-  test "an all-null dated series mounts a date frame with its actual dates and no gain amounts" do
+  test "an all-null dated series retains the upstream noninteractive no-data state" do
     dates = (@first..@last).to_a
     render_gains(dates)
 
     assert_selector "p.text-3xl", exact_text: "Unavailable"
     assert_text I18n.t("UI.account.chart.no_data_available")
-    selector = "#lineChart[data-controller='time-series-chart'][data-time-series-chart-selectable-value='true']"
-    assert_selector selector
-    frame = page.find(selector)
-    payload = JSON.parse(frame["data-time-series-chart-data-value"])
-    assert_equal dates.map(&:iso8601), payload.fetch("values").pluck("date")
-    assert_equal [ nil, nil, nil ], payload.fetch("values").pluck("value")
+    assert_no_selector "[data-controller='time-series-chart']"
+    assert_no_selector ".absolute.inset-0", visible: :all
   end
 
   test "no dated points or a single unavailable date do not offer a range selector" do
